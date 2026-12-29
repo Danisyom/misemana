@@ -14,7 +14,7 @@ import {
 import { extractPdfText, isPasswordError } from './pdf-text.js';
 
 const PHASE = 'Fase 1A';
-const APP_VERSION = '0.1.0';
+const APP_VERSION = '0.2.0';
 const MONTHS_SHORT = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 
@@ -27,20 +27,31 @@ const EDIT_FIELDS = [
   { key: 'statementBalance', label: 'Saldo al corte', type: 'money', placeholder: '0.00' },
   { key: 'noInterestPayment', label: 'Pago para no generar intereses', type: 'money', placeholder: '0.00' },
   { key: 'minimumPayment', label: 'Pago mínimo', type: 'money', placeholder: '0.00' },
-  { key: 'interest', label: 'Intereses', type: 'money', placeholder: '0.00' },
-  { key: 'fees', label: 'Comisiones', type: 'money', placeholder: '0.00' },
+  { key: 'minimumPlusDeferred', label: 'Pago mínimo + diferidos a meses', type: 'money', placeholder: '0.00' },
+  { key: 'previousBalance', label: 'Saldo anterior', type: 'money', placeholder: '0.00' },
   { key: 'payments', label: 'Pagos y abonos', type: 'money', placeholder: '0.00' },
+  { key: 'interest', label: 'Intereses', type: 'money', placeholder: '0.00' },
+  { key: 'iva', label: 'IVA de intereses y comisiones', type: 'money', placeholder: '0.00' },
+  { key: 'fees', label: 'Comisiones', type: 'money', placeholder: '0.00' },
   { key: 'creditLimit', label: 'Límite de crédito', type: 'money', placeholder: '0.00' },
+  { key: 'creditAvailable', label: 'Crédito disponible', type: 'money', placeholder: '0.00' },
+  { key: 'totalDebt', label: 'Saldo deudor total', type: 'money', placeholder: '0.00' },
+  { key: 'msiBalance', label: 'Saldo a meses', type: 'money', placeholder: '0.00' },
   { key: 'rate', label: 'Tasa de interés anual (%)', type: 'rate', placeholder: '0.00' },
 ];
 const FIELD_GROUPS = [
   { title: 'Tu tarjeta', keys: ['last4', 'periodStart', 'periodEnd', 'cutDate', 'dueDate'] },
-  { title: 'Saldos e intereses', keys: ['statementBalance', 'noInterestPayment', 'minimumPayment', 'interest', 'fees', 'payments', 'creditLimit', 'rate'] },
+  { title: 'Tu pago del periodo', keys: ['statementBalance', 'noInterestPayment', 'minimumPayment', 'minimumPlusDeferred', 'previousBalance', 'payments'] },
+  { title: 'Intereses y costo', keys: ['interest', 'iva', 'fees', 'rate'] },
+  { title: 'Tu crédito', keys: ['totalDebt', 'msiBalance', 'creditLimit', 'creditAvailable'] },
 ];
 const FIELD_NAMES = Object.fromEntries(EDIT_FIELDS.map((f) => [f.key, f.label]));
 FIELD_NAMES.rate = 'Tasa de interés anual';
 FIELD_NAMES.bank = 'Banco';
 FIELD_NAMES.previousBalance = 'Saldo anterior';
+const MONEY_FIELD_KEYS = ['statementBalance', 'noInterestPayment', 'minimumPayment', 'minimumPlusDeferred', 'interest', 'iva', 'fees', 'payments', 'creditLimit', 'creditAvailable', 'totalDebt', 'msiBalance', 'previousBalance'];
+// Campos nuevos u opcionales: si el estado no los trae, no se muestran como "No encontrado".
+const OPTIONAL_FIELD_KEYS = new Set(['rate', 'previousBalance', 'minimumPlusDeferred', 'iva', 'creditAvailable', 'totalDebt', 'msiBalance']);
 
 const ICONS = {
   situacion: '<path d="M3 12h4l2.5-7 4 14L16 12h5"/>',
@@ -155,7 +166,7 @@ function fieldValueText(key, field) {
   if (key === 'last4') return `•••• ${v}`;
   if (key === 'periodStart' || key === 'periodEnd' || key === 'cutDate' || key === 'dueDate') return fmtDate(v);
   if (key === 'rate') return `${v}%`;
-  if (key === 'previousBalance' || ['statementBalance', 'noInterestPayment', 'minimumPayment', 'interest', 'fees', 'payments', 'creditLimit'].includes(key)) return fmtMoney(v);
+  if (MONEY_FIELD_KEYS.includes(key)) return fmtMoney(v);
   return String(v);
 }
 
@@ -477,9 +488,9 @@ function fieldRow(key, field, { compact = false } = {}) {
     <div class="field-side">${tag(method)}</div>
   </div>`;
 }
-function renderFields(fields, { extraKeys = [] } = {}) {
+function renderFields(fields) {
   const groups = FIELD_GROUPS.map((g) => {
-    const keys = [...g.keys, ...(g.title === 'Saldos e intereses' ? extraKeys.filter((k) => !g.keys.includes(k)) : [])];
+    const keys = g.keys.filter((k) => !(OPTIONAL_FIELD_KEYS.has(k) && valueOf(fields?.[k]) == null));
     return `<div class="field-group">
       <div class="field-group-title">${esc(g.title)}</div>
       ${keys.map((k) => fieldRow(k, fields?.[k])).join('')}
@@ -504,18 +515,18 @@ function renderMsiPlans(plans, { emptyText = 'No detecté cargos a meses sin int
   return `<div class="msi-list">${plans.map((p) => {
     const pct = p.total ? Math.min(100, Math.round((p.current / p.total) * 100)) : 0;
     const footLeft = p.futureCharges != null ? `Faltan ${plural(p.futureCharges, 'cuota', 'cuotas')} por cargar` : 'Cuotas futuras por calcular';
-    const footRight = p.futureDebt != null ? `Deuda futura estimada ${fmtMoney(p.futureDebt)}` : 'Monto de cuota no detectado';
+    const footRight = p.futureDebt != null ? `${p.futureDebtMethod === 'leido' ? 'Saldo pendiente' : 'Deuda futura estimada'} ${fmtMoney(p.futureDebt)}` : 'Monto de cuota no detectado';
     return `<article class="msi-card">
       <div class="msi-top">
         <div class="msi-main">
           <div class="msi-merchant">${esc(p.merchant)}</div>
-          <div class="msi-meta">${p.cardLabel ? esc(p.cardLabel) + ' · ' : ''}Cuota ${p.current} de ${p.total}</div>
+          <div class="msi-meta">${p.cardLabel ? esc(p.cardLabel) + ' · ' : ''}Cuota ${p.current} de ${p.total}${p.originalAmount != null ? ` · Original ${fmtMoney(p.originalAmount)}` : ''}</div>
         </div>
         <div class="msi-cuota">${p.cuota != null ? fmtMoney(p.cuota) : '—'}<span>/mes</span></div>
       </div>
       <div class="progress" aria-label="Avance del plan ${p.current} de ${p.total}" role="img"><span style="width:${pct}%"></span></div>
       <div class="msi-foot"><span>${esc(footLeft)}</span><span>${esc(footRight)}</span></div>
-      <div class="msi-tags">${tag('leido')}${p.futureDebt != null ? tag('estimado') : tag('falta')}</div>
+      <div class="msi-tags">${tag('leido')}${p.futureDebt != null ? tag(p.futureDebtMethod || 'estimado') : tag('falta')}</div>
     </article>`;
   }).join('')}</div>`;
 }
@@ -531,6 +542,101 @@ function renderRecurring(items, { emptyText = 'No detecté cargos recurrentes co
       <div class="recurring-right"><span class="recurring-amount">${fmtMoney(c.amount)}</span>${tag('inferido')}</div>
     </div>`;
   }).join('')}</div>`;
+}
+function renderScenarios(scenarios) {
+  if (!scenarios || !scenarios.length) return '';
+  return `<div class="scenario-list">${scenarios.map((s) => {
+    const isTotal = s.months === 0 || /no\s+generar\s+intereses/i.test(s.label);
+    return `<div class="scenario-row${isTotal ? ' is-total' : ''}">
+      <div class="scenario-main"><span class="scenario-label">${esc(s.label)}</span><span class="scenario-pay">Pagas ${fmtMoney(s.payment)}</span></div>
+      <div class="scenario-side"><span class="scenario-duration">${esc(s.duration)}</span><span class="scenario-interest">${s.interest > 0 ? `Intereses ${fmtMoney(s.interest)}` : 'Sin intereses'}</span></div>
+    </div>`;
+  }).join('')}</div>`;
+}
+/** Explicaciones locales y deterministas de lo más importante del estado. */
+function renderUnderstand(statement, sum) {
+  const scenarios = sum.paymentScenarios || [];
+  const noInterest = sum.noInterest ?? sum.stateBalance;
+  const options = [];
+  if (noInterest != null) options.push({
+    key: 'total', icon: 'shield', title: 'Pago para no generar intereses', amount: noInterest,
+    text: 'Cubre tus compras regulares del periodo. Si pagas esto, no se generan intereses sobre ellas. Los MSI y cargos con intereses siguen su propio plan.',
+  });
+  if (sum.minimumPlusDeferred != null) options.push({
+    key: 'min-plus', icon: 'calendar', title: 'Pago mínimo + diferidos a meses', amount: sum.minimumPlusDeferred,
+    text: 'Suma tu pago mínimo y la mensualidad de tus compras o cargos diferidos a meses. Te mantiene al corriente y cubre lo que toca de tus MSI este periodo.',
+  });
+  if (sum.minimum != null) options.push({
+    key: 'min', icon: 'alert', title: 'Pago mínimo', amount: sum.minimum,
+    text: 'Es lo menos que puedes pagar para mantener tu crédito al corriente. Si pagas solo esto, el saldo que no cubras genera intereses.',
+  });
+  const optionsHtml = options.length ? `<section class="card understand-card">
+      <div class="understand-head"><h3>¿Cuánto puedes pagar este periodo?</h3>${tag('leido')}</div>
+      <div class="pay-options">${options.map((o) => `<div class="pay-option${o.key === 'total' ? ' is-recommended' : ''}">
+        <span class="pay-option-ico">${icon(o.icon, 18)}</span>
+        <div class="pay-option-main"><div class="pay-option-head"><strong>${esc(o.title)}</strong><span class="pay-option-amount">${fmtMoney(o.amount)}</span></div><p>${esc(o.text)}</p></div>
+      </div>`).join('')}</div>
+    </section>` : '';
+  const minScenario = scenarios.find((s) => /^el\s+pago\s+m[ií]nimo$/i.test(s.label) && s.months > 0);
+  const totalScenario = scenarios.find((s) => /no\s+generar\s+intereses/i.test(s.label));
+  let scenarioSection = '';
+  if (scenarios.length) {
+    const callout = minScenario
+      ? `<div class="insight-callout"><span class="insight-ico">${icon('clock', 18)}</span><div><strong>Si pagas solo el mínimo…</strong><p>Según la tabla de tu estado, tardarías <strong>${esc(minScenario.duration)}</strong> en terminar de pagar tus compras regulares y pagarías <strong>${fmtMoney(minScenario.interest)}</strong> de intereses.${totalScenario ? ` Si pagas <strong>${fmtMoney(totalScenario.payment)}</strong> este periodo, no generas intereses sobre esas compras.` : ''}</p></div></div>`
+      : '';
+    scenarioSection = `<section class="card understand-card">
+      <div class="understand-head"><h3>Si pagas solo el mínimo</h3>${tag('leido')}</div>
+      ${callout}
+      ${renderScenarios(scenarios)}
+      <p class="scenario-note">Datos leídos de la tabla de tu estado. Asumen que no haces más compras o disposiciones de efectivo, que pagas a tiempo y que la tasa no cambia.</p>
+    </section>`;
+  }
+  let costSection = '';
+  if (sum.interest != null) {
+    costSection = `<section class="card understand-card">
+      <div class="understand-head"><h3>¿Por qué hay intereses este periodo?</h3>${tag('leido')}</div>
+      <div class="cost-breakdown">
+        <div><span>Intereses</span><strong>${fmtMoney(sum.interest)}</strong></div>
+        ${sum.iva != null ? `<div><span>IVA de intereses y comisiones</span><strong>${fmtMoney(sum.iva)}</strong></div>` : ''}
+        ${sum.interestCost != null && sum.iva != null ? `<div class="cost-total"><span>Intereses + IVA</span><strong>${fmtMoney(sum.interestCost)}</strong></div>` : ''}
+      </div>
+      <p class="understand-note">Es el costo de financiar el saldo que no cubriste del periodo anterior con tu pago. Si pagas el <strong>pago para no generar intereses</strong>, en el siguiente periodo no se generan intereses sobre tus compras regulares.</p>
+    </section>`;
+  }
+  let utilizationSection = '';
+  if (sum.utilization != null && sum.creditLimit != null) {
+    const used = sum.creditAvailable != null ? Math.round((sum.creditLimit - sum.creditAvailable) * 100) / 100 : sum.totalDebt;
+    const pct = Math.max(0, Math.min(100, sum.utilization));
+    utilizationSection = `<section class="card understand-card">
+      <div class="understand-head"><h3>Uso de tu límite de crédito</h3>${tag('calculado')}</div>
+      <div class="utilization-top"><strong>${sum.utilization.toFixed(2).replace('.', ',')}% usado</strong><span>${fmtMoney(used)} de ${fmtMoney(sum.creditLimit)}</span></div>
+      <div class="usage-bar" role="img" aria-label="Uso del límite de crédito: ${pct}%"><span style="width:${pct}%"></span></div>
+      <p class="understand-note">${sum.creditAvailable != null ? `Te quedan <strong>${fmtMoney(sum.creditAvailable)}</strong> disponibles. ` : ''}Este porcentaje solo dice cuánto de tu línea ya está comprometido; no es una calificación ni una recomendación.</p>
+    </section>`;
+  }
+  const glossary = [
+    ['Fecha de corte', 'El día en que el banco cierra tu estado de cuenta. Con el saldo de ese día se calculan los intereses y el pago del periodo.'],
+    ['Fecha límite de pago', 'El día máximo para pagar sin caer en mora. Si pagas después, pueden cobrarte comisiones por pago tardío e intereses moratorios.'],
+    ['Pago para no generar intereses', 'El monto que cubre tus compras regulares del periodo. Si pagas esto, no se generan intereses sobre ellas en el siguiente periodo. Los MSI y los cargos con intereses siguen su propio plan.'],
+    ['Pago mínimo', 'Lo menos que debes pagar para que tu crédito se considere al corriente. No significa que con eso termines tu deuda: el saldo que no cubras genera intereses.'],
+    ['Pago mínimo + diferidos a meses', 'La suma de tu pago mínimo y la mensualidad de tus compras o cargos diferidos a meses.'],
+    ['Meses sin intereses (MSI)', 'Compras que divides en cuotas mensuales sin pagar intereses. El estado muestra cuántas cuotas llevas (por ejemplo, 10 de 12) y cuánto falta por pagar.'],
+    ['Intereses e IVA', 'Los intereses son el costo de financiar el saldo que no pagaste. El IVA es el impuesto que corresponde a esos intereses y comisiones.'],
+    ['Límite y crédito disponible', 'El límite es el crédito total que el banco te autorizó. El disponible es lo que aún puedes usar; la diferencia es lo que ya tienes comprometido.'],
+    ['Tasa de interés anual', 'El porcentaje anual que se usa para calcular los intereses. En las tarjetas puede ser variable: cambia con el tiempo.'],
+    ['CAT', 'Costo Anual Total: una medida que incluye la tasa y otros costos. Sirve para comparar tarjetas; no es lo que pagas cada mes.'],
+  ];
+  if (!optionsHtml && !scenarioSection && !costSection && !utilizationSection) return '';
+  return `<div class="understand">
+    ${optionsHtml}
+    ${scenarioSection}
+    ${costSection}
+    ${utilizationSection}
+    <details class="glossary card">
+      <summary>${icon('info', 18)}<span>Glosario: qué significa cada término</span>${icon('chevronRight', 18)}</summary>
+      <dl class="glossary-list">${glossary.map(([t, d]) => `<div><dt>${esc(t)}</dt><dd>${esc(d)}</dd></div>`).join('')}</dl>
+    </details>
+  </div>`;
 }
 function reviewNote() {
   return '';
@@ -586,9 +692,11 @@ function renderHome() {
   const interestValues = entries.map((e) => e.sum.interest).filter((v) => v != null);
   const feeValues = entries.map((e) => e.sum.fees).filter((v) => v != null);
   const minValues = entries.map((e) => e.sum.minimum).filter((v) => v != null);
+  const ivaValues = entries.map((e) => e.sum.iva).filter((v) => v != null);
   const interestTotal = interestValues.length ? interestValues.reduce((a, b) => a + b, 0) : null;
   const feeTotal = feeValues.length ? feeValues.reduce((a, b) => a + b, 0) : null;
   const minTotal = minValues.length ? minValues.reduce((a, b) => a + b, 0) : null;
+  const ivaTotal = ivaValues.length ? ivaValues.reduce((a, b) => a + b, 0) : null;
   const sourceBits = entries.map((e) => `${cardLabel(e.card)} (corte ${fmtDate(e.sum.cutDate)})`).join(' · ');
   const plans = allPlans(entries);
   const recurring = aggregateRecurring(state.statements);
@@ -625,6 +733,7 @@ function renderHome() {
         <div class="pay-amounts">
           <div><span class="mini-label">Para no generar intereses</span><strong>${fmtMoney(noInterest)}</strong></div>
           <div><span class="mini-label">Pago mínimo</span><strong>${fmtMoney(sum.minimum)}</strong></div>
+          ${sum.minimumPlusDeferred != null ? `<div><span class="mini-label">Pago mínimo + diferidos</span><strong>${fmtMoney(sum.minimumPlusDeferred)}</strong></div>` : ''}
         </div>
       </div>
       ${pastNote}
@@ -634,6 +743,23 @@ function renderHome() {
       </div>
     </article>`;
   }).join('');
+  const insights = [];
+  for (const { card, sum } of entries) {
+    const sc = sum.paymentScenarios || [];
+    const minScenario = sc.find((s) => /^el\s+pago\s+m[ií]nimo$/i.test(s.label) && s.months > 0);
+    const totalScenario = sc.find((s) => /no\s+generar\s+intereses/i.test(s.label));
+    if (!minScenario && sum.interest == null && sum.utilization == null) continue;
+    const items = [];
+    if (minScenario) items.push(`${icon('clock', 16)}<span>Si pagas solo el mínimo de <strong>${fmtMoney(minScenario.payment)}</strong>, tardarías <strong>${esc(minScenario.duration)}</strong> y pagarías <strong>${fmtMoney(minScenario.interest)}</strong> de intereses.</span>`);
+    if (totalScenario) items.push(`${icon('check', 16)}<span>Si pagas <strong>${fmtMoney(totalScenario.payment)}</strong> este periodo, no generas intereses sobre tus compras regulares.</span>`);
+    if (sum.interest != null) items.push(`${icon('file', 16)}<span>Este periodo te cobraron <strong>${fmtMoney(sum.interest)}</strong> de intereses${sum.iva != null ? ` + <strong>${fmtMoney(sum.iva)}</strong> de IVA` : ''}.</span>`);
+    if (sum.utilization != null) items.push(`${icon('situacion', 16)}<span>Estás usando <strong>${sum.utilization.toFixed(2).replace('.', ',')}%</strong> de tu límite de crédito (${fmtMoney(sum.creditLimit)}).</span>`);
+    insights.push(`<section class="card insight-card">
+      <div class="insight-card-head">${bankMark(card.bank)}<div><strong>${esc(cardLabel(card))}</strong><span>Lo que debes saber de tu estado</span></div></div>
+      <ul class="insight-list">${items.map((it) => `<li>${it}</li>`).join('')}</ul>
+      <a class="text-link" href="#deudas/${esc(card.id)}" data-nav="#deudas/${esc(card.id)}">Entiende tu estado ${icon('chevronRight', 16)}</a>
+    </section>`);
+  }
   const issuesBlock = issues.length ? `<section class="card review-needed">
       <div class="review-needed-head">${icon('alert', 18)}<strong>Por revisar en tus estados</strong></div>
       ${issues.map(({ card, statement, issues: list }) => `<div class="review-needed-row"><div><strong>${esc(cardLabel(card))}</strong> <span class="muted">corte ${fmtDate(getVal(statement, 'cutDate'))}</span></div><button type="button" class="btn btn-small btn-secondary" data-action="edit-statement" data-statement-id="${esc(statement.id)}">${icon('pencil', 15)} Corregir</button><ul class="issue-list">${list.map((it) => `<li>${esc(it.label)}: no encontrado</li>`).join('')}</ul></div>`).join('')}
@@ -654,10 +780,11 @@ function renderHome() {
       <p class="hero-note">${icon('info', 15)}<span>Calculado con tus estados importados. No incluye compras posteriores al corte ni bancos que aún no importas.</span></p>
     </section>
     <div class="stat-grid">
-      <div class="stat-card"><span class="mini-label">Intereses del periodo</span><strong>${fmtMoney(interestTotal)}</strong><span class="stat-sub">${interestValues.length ? 'Cobrados en tus estados' : 'No detectados'}</span></div>
+      <div class="stat-card"><span class="mini-label">Intereses del periodo</span><strong>${fmtMoney(interestTotal)}</strong><span class="stat-sub">${interestValues.length ? `Cobrados en tus estados${ivaTotal != null ? ` · IVA ${fmtMoney(ivaTotal)}` : ''}` : 'No detectados'}</span></div>
       <div class="stat-card"><span class="mini-label">Comisiones</span><strong>${fmtMoney(feeTotal)}</strong><span class="stat-sub">${feeValues.length ? 'Cobradas en tus estados' : 'No detectadas'}</span></div>
       <div class="stat-card"><span class="mini-label">Pago mínimo</span><strong>${fmtMoney(minTotal)}</strong><span class="stat-sub">${minValues.length ? 'Suma de tus estados' : 'No detectado'}</span></div>
     </div>
+    ${insights.length ? `<div class="section-head"><h2 class="section-title">Lo que debes saber</h2><span class="section-count">De tu estado</span></div>${insights.join('')}` : ''}
     <div class="section-head"><h2 class="section-title">Próximos pagos</h2><span class="section-count">${plural(entries.length, 'tarjeta', 'tarjetas')}</span></div>
     ${dueCards}
     <div class="section-head"><h2 class="section-title">Meses sin intereses</h2><span class="section-count">${plans.length ? plural(plans.length, 'plan', 'planes') : 'Sin MSI'}</span></div>
@@ -706,7 +833,9 @@ function renderCardDetail(card, statement) {
   const recurring = aggregateRecurring(state.statements.filter((s) => s.cardId === card.id));
   for (const r of recurring) r.cardLabel = cardLabel(card);
   const fields = statement.fields || {};
-  const extraKeys = fields.previousBalance ? ['previousBalance'] : [];
+  const parserNote = statement.parserVersion && statement.parserVersion !== PARSER_VERSION
+    ? `<div class="banner banner-warn">${icon('info', 17)}<span>Este estado se leyó con una versión anterior del lector. Para aprovechar los datos nuevos (por ejemplo, escenarios de pago, saldo total o crédito disponible), elimina este estado y vuelve a importar el mismo PDF.</span></div>`
+    : '';
   const historyRows = sts.map((st, i) => {
     const s = summarizeStatement(st, today);
     const active = st.id === statement.id;
@@ -721,20 +850,24 @@ function renderCardDetail(card, statement) {
       <div class="detail-title-row">${bankMark(card.bank, 'lg')}<div><p class="eyebrow">Tarjeta de crédito</p><h1 class="page-title page-title-sm">${esc(cardLabel(card))}</h1></div></div>
       <p class="page-sub">${isLatest ? 'Estado más reciente' : 'Estado anterior'} · corte ${fmtDate(sum.cutDate)}${getVal(statement, 'periodStart') ? ` · periodo del ${fmtDate(getVal(statement, 'periodStart'))} al ${fmtDate(getVal(statement, 'periodEnd'))}` : ''}</p>
     </div>
+    ${parserNote}
     <section class="statement-hero card">
       <div class="statement-top"><span class="mini-label">Saldo al corte</span>${tag(getVal(statement, 'statementBalance') != null ? (fields.statementBalance?.method || 'leido') : 'falta')}</div>
       <div class="statement-amount">${fmtMoney(sum.stateBalance)}</div>
       <div class="statement-meta"><span>${icon('calendar', 15)} Vence ${sum.dueDate ? fmtDate(sum.dueDate) : 'sin fecha'}</span><span class="status-pill status-${dl.cls}">${esc(dl.text)}</span></div>
-      <div class="statement-pair">
+      <div class="statement-pair${sum.minimumPlusDeferred != null ? ' three' : ''}">
         <div><span class="mini-label">Para no generar intereses</span><strong>${fmtMoney(noInterest)}</strong></div>
         <div><span class="mini-label">Pago mínimo</span><strong>${fmtMoney(sum.minimum)}</strong></div>
+        ${sum.minimumPlusDeferred != null ? `<div><span class="mini-label">Pago mínimo + diferidos</span><strong>${fmtMoney(sum.minimumPlusDeferred)}</strong></div>` : ''}
       </div>
       ${pastNote}
       ${!isLatest ? `<a class="text-link text-link-inline" href="#deudas/${esc(card.id)}" data-nav="#deudas/${esc(card.id)}">${icon('arrowLeft', 15)} Ver estado más reciente</a>` : ''}
     </section>
+    <div class="section-head"><h2 class="section-title">Entiende tu estado</h2><span class="section-count">En claro</span></div>
+    ${renderUnderstand(statement, sum)}
     <div class="section-head"><h2 class="section-title">Datos del estado</h2><span class="section-count">${statement.status === 'completo' ? 'Lectura completa' : plural(statement.issues?.length || 0, 'dato por revisar', 'datos por revisar')}</span></div>
     <section class="card">
-      ${renderFields(fields, { extraKeys })}
+      ${renderFields(fields)}
       ${renderSources(fields)}
     </section>
     <div class="section-head"><h2 class="section-title">Meses sin intereses</h2><span class="section-count">${plans.length ? plural(plans.length, 'plan', 'planes') : 'Sin MSI'}</span></div>
@@ -836,7 +969,8 @@ function renderReview() {
   const errorBanner = state.reviewError ? `<div class="banner banner-error">${icon('alert', 17)}<span>${esc(state.reviewError)}</span></div>` : '';
   const plans = msiSummary({ msi: parsed.msi || [] }).plans;
   const recurringPending = aggregateRecurring([{ id: 'pending', bank: bank.code, last4, fields: parsed.fields, recurringCandidates: parsed.recurringCandidates || [] }]);
-  const summaryFields = renderFields(parsed.fields, { extraKeys: parsed.fields.previousBalance ? ['previousBalance'] : [] });
+  const summaryFields = renderFields(parsed.fields);
+  const scenariosPending = parsed.paymentScenarios || [];
   return `<div class="review-page">
     ${topbarBack('#situacion', 'Cancelar', { action: 'cancel-review' })}
     <main class="page">
@@ -853,6 +987,11 @@ function renderReview() {
       </section>
       <div class="section-head"><h2 class="section-title">Meses sin intereses</h2><span class="section-count">${plans.length ? plural(plans.length, 'plan', 'planes') : 'Sin MSI'}</span></div>
       ${renderMsiPlans(plans, { emptyText: 'No detecté cargos a meses sin intereses en este estado.' })}
+      ${scenariosPending.length ? `<div class="section-head"><h2 class="section-title">Escenarios de pago</h2><span class="section-count">${plural(scenariosPending.length, 'opción', 'opciones')}</span></div>
+      <section class="card">
+        ${renderScenarios(scenariosPending)}
+        <p class="scenario-note">Leídos de la tabla de tu estado: cuánto pagarías y en cuánto tiempo, según el pago mensual que elijas.</p>
+      </section>` : ''}
       <div class="section-head"><h2 class="section-title">Cargos recurrentes candidatos</h2><span class="section-count">${recurringPending.length ? plural(recurringPending.length, 'candidato', 'candidatos') : 'Ninguno'}</span></div>
       ${renderRecurring(recurringPending, { emptyText: 'No detecté cargos recurrentes conocidos en este estado.' })}
       <div class="review-actions">
@@ -1067,6 +1206,7 @@ async function persistParsed({ parsed, pdfHash = null, isDemo = false, correctio
   const st = {
     id: uid('st'), cardId: card.id, bank: bank.code, bankName: bank.name, last4: last4 || null,
     fields: parsed.fields || {}, msi: parsed.msi || [], msiSectionFound: !!parsed.msiSectionFound,
+    paymentScenarios: parsed.paymentScenarios || [],
     recurringCandidates: parsed.recurringCandidates || [], issues: parsed.issues || [],
     status: parsed.status || 'parcial', parserVersion: parsed.parserVersion || PARSER_VERSION,
     source: { kind: isDemo ? 'demo' : 'pdf', hash: pdfHash || null },

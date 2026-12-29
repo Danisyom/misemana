@@ -1,5 +1,5 @@
 // Mi Semana — service worker. Cachea la app para usarla sin internet.
-const VERSION = 'mi-semana-1a-v2';
+const VERSION = 'mi-semana-1a-v3';
 const CORE = [
   './',
   './index.html',

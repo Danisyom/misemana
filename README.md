@@ -8,10 +8,12 @@
 ## Qué hace esta fase
 
 - **Importa un PDF de crédito** (Nu o BBVA) en el teléfono. Los PDFs con texto se procesan localmente con PDF.js; si el PDF está protegido, pide la contraseña solo para abrirlo y no la guarda.
-- **Extrae con fuente:** banco, tarjeta (últimos 4), periodo, corte, fecha límite, saldo al corte, pago para no generar intereses, pago mínimo, intereses, comisiones, pagos, límite de crédito, tasa, saldo anterior.
-- **Reconstruye MSI:** detecta los cargos a meses sin intereses, el avance "X de Y", la cuota y calcula las cuotas futuras.
+- **Extrae con fuente:** banco, tarjeta (últimos 4), periodo, corte, fecha límite, saldo al corte, pago para no generar intereses, pago mínimo, pago mínimo + diferidos a meses, intereses, IVA, comisiones, pagos, saldo anterior, límite de crédito, crédito disponible, saldo deudor total, saldo a meses y tasa de interés anual (sin IVA cuando el estado la publica así).
+- **Reconstruye MSI:** detecta los cargos a meses sin intereses, el avance "X de Y", la cuota, el monto original y el saldo pendiente; calcula las cuotas futuras si el banco no publica el saldo.
+- **Lee los escenarios de pago:** la tabla "Cuánto pagarías por tus compras regulares" (pago mínimo, 2 veces, 5 veces, pago para no generar intereses) con meses e intereses.
 - **Detecta cargos recurrentes candidatos** (Smart Fit, seguros, suscripciones) y los confirma como recurrentes cuando aparecen en más de un estado.
 - **"Tu situación":** deuda total estimada (saldo del estado + cuotas MSI por cargar), próximos pagos, intereses del periodo, MSI y cargos recurrentes. Cada cifra muestra su fuente, fecha y sello: Leído / Inferido / Estimado / Calculado / Corregido / Falta.
+- **"Lo que debes saber" y "Entiende tu estado":** explicaciones locales y deterministas con tus cifras: opciones de pago, cuánto tardarías y cuánto pagarías de intereses si pagas solo el mínimo, desglose de intereses + IVA, uso de tu límite de crédito y glosario. Sin IA en la nube: no inventa datos.
 - **Memoria local:** registro de eventos (importaciones, correcciones, exportaciones, etc.).
 - **Respaldo:** exportar e importar un JSON con tarjetas, estados, MSI y eventos. Se puede fusionar o reemplazar. No incluye PDFs.
 - **Datos de ejemplo** para conocer la app sin usar estados reales.
@@ -21,7 +23,7 @@
 
 - No lee estados de **débito**, ni de Banamex o Revolut. Eso llega en la Fase 1B.
 - No construye todavía el presupuesto automático de caja, el plan semanal de pagos ni la conciliación entre débito y crédito.
-- No hay IA en la nube en esta fase: la lectura es local y determinista.
+- No hay IA conversacional en esta fase: las explicaciones son locales, deterministas y usan tus cifras; la IA que entiende tu situación llega en la Fase 4.
 - No hay conexión automática con bancos ni se piden credenciales.
 - No interpreta capturas o fotos: por ahora solo PDFs con texto. Si un PDF es una imagen escaneada, lo avisa y no inventa datos.
 

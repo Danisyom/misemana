@@ -3,7 +3,7 @@
 // El texto sale del PDF en el teléfono; aquí solo se interpretan campos,
 // MSI y cargos recurrentes candidatos. Todo dato lleva su línea de origen.
 
-export const PARSER_VERSION = '1a-0.1';
+export const PARSER_VERSION = '1a-0.2';
 export const SUPPORTED_BANKS = { bbva: 'BBVA', nu: 'Nu' };
 
 const MONTHS = {
@@ -19,9 +19,10 @@ const MONTHS = {
   octubre: 10, oct: 10,
   noviembre: 11, nov: 11,
   diciembre: 12, dic: 12,
+  january: 1, jan: 1, february: 2, march: 3, april: 4, june: 6, july: 7, august: 8, september: 9, october: 10, november: 11, december: 12,
 };
 const MONTH_NAMES = ['', 'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
-const MONTH_ALTERNATION = 'enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre|sept|ene|feb|mar|abr|may|jun|jul|ago|sep|oct|nov|dic';
+const MONTH_ALTERNATION = 'enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre|sept|ene|feb|mar|abr|may|jun|jul|ago|sep|oct|nov|dic|january|february|march|april|june|july|august|september|october|november|december|jan|apr|aug';
 
 const FIELD_LABELS = {
   last4: 'Tarjeta',
@@ -36,6 +37,11 @@ const FIELD_LABELS = {
   fees: 'Comisiones',
   payments: 'Pagos y abonos',
   creditLimit: 'Límite de crédito',
+  creditAvailable: 'Crédito disponible',
+  totalDebt: 'Saldo deudor total',
+  msiBalance: 'Saldo a meses',
+  minimumPlusDeferred: 'Pago mínimo + diferidos a meses',
+  iva: 'IVA de intereses y comisiones',
   rate: 'Tasa de interés anual',
   previousBalance: 'Saldo anterior',
 };
@@ -44,23 +50,28 @@ export const FIELD_LABEL_LIST = FIELD_LABELS;
 const FIELD_PATTERNS = {
   cutDate: [/\bfecha\s+de\s+corte\b/i, /\bfecha\s+de\s+cierre\b/i, /\bcorte\b/i],
   dueDate: [/\bfecha\s+l[ií]mite\s+de\s+pago\b/i, /\bfecha\s+de\s+pago\b/i, /\bl[ií]mite\s+de\s+pago\b/i, /\bpaga\s+antes\s+del?\b/i],
-  statementBalance: [/\bsaldo\s+al\s+corte\b/i, /\bsaldo\s+del\s+estado(?:\s+de\s+cuenta)?\b/i, /\badeudo\s+al\s+corte\b/i],
+  statementBalance: [/\bsaldo\s+al\s+corte\b/i, /\bsaldo\s+del\s+estado(?:\s+de\s+cuenta)?\b/i, /\badeudo\s+al\s+corte\b/i, /\bsaldo\s+cargos?\s+regulares?\b/i],
   noInterestPayment: [/\bpago\s+para\s+no\s+generar\s+inter[eé]s(?:es)?\b/i, /\bsaldo\s+para\s+no\s+generar\s+inter[eé]s(?:es)?\b/i],
   minimumPayment: [/\bpago\s+m[ií]nimo(?:\s+requerido)?\b/i],
-  interest: [/\btotal\s+de\s+inter[eé]s(?:es)?\b/i, /\bintereses\s+ordinarios\b/i, /\bintereses\b/i, /\binter[eé]s\b/i],
-  fees: [/\btotal\s+de\s+comisiones\b/i, /\bcomisi[oó]n\s+por\s+manejo\s+de\s+cuenta\b/i, /\bcomisiones\b/i, /\bcomisi[oó]n\b/i, /\banualidad\b/i],
+  minimumPlusDeferred: [/\bpago\s+m[ií]nimo\s*\+\s*(?:compras?\s+y\s+cargos?\s+diferidos?\s+a\s+meses|compras?\s+y\s+cargos?\s+a\s+meses|meses\s+sin\s+intereses|diferidos?)\b/i],
+  interest: [/\bmonto\s+de\s+inter[eé]s(?:es)?\b/i, /\btotal\s+de\s+inter[eé]s(?:es)?\b/i, /\bintereses\s+ordinarios\b/i, /\bintereses\b/i, /\binter[eé]s\b/i],
+  fees: [/\bmonto\s+de\s+comisiones\b/i, /\btotal\s+de\s+comisiones\b/i, /\bcomisi[oó]n\s+por\s+manejo\s+de\s+cuenta\b/i, /\bcomisiones\b/i, /\bcomisi[oó]n\b/i, /\banualidad\b/i],
   payments: [/\bpagos\s+y\s+abonos\b/i, /\bpagos\s+recibidos\b/i, /\bpagos\s+y\s+cr[eé]ditos\b/i, /\babonos\b/i],
   creditLimit: [/\bl[ií]mite\s+de\s+cr[eé]dito\b/i],
+  creditAvailable: [/\bcr[eé]dito\s+disponible\b/i, /\bdisponible\s+de\s+cr[eé]dito\b/i],
+  totalDebt: [/\bsaldo\s+deudor\s+total\b/i, /\badeudo\s+total\b/i, /\bsaldo\s+total\b/i],
+  msiBalance: [/\bsaldo\s+cargos?\s+a\s+meses\b/i, /\bsaldo\s+a\s+meses\b/i, /\bsaldo\s+de\s+compras\s+a\s+meses\b/i],
+  iva: [/\biva\s+de\s+inter[eé]s(?:es)?\s+y\s+comisiones\b/i, /\biva\b/i],
   rate: [/\btasa\s+de\s+inter[eé]s\s+anual\b/i, /\btasa\s+anual\b/i, /\btasa\s+de\s+inter[eé]s\b/i],
-  previousBalance: [/\bsaldo\s+anterior\b/i],
+  previousBalance: [/\bsaldo\s+anterior\b/i, /\badeudo\s+del\s+periodo\s+anterior\b/i],
 };
 
 const SERVICE_PATTERNS = [
   { kind: 'smartfit', re: /smart\s*fit|smartfit/i, name: () => 'Smart Fit' },
   { kind: 'seguro', re: /\bseguros?\b|\bgnp\b|\bhdi\b|qu[aá]litas|\baxa\b|\bmapfre\b|\bzurich\b/i, name: (line) => (/moto/i.test(line) ? 'Seguro de moto' : 'Seguro') },
-  { kind: 'streaming', re: /netflix|spotify|disney\+|hbo|prime\s+video|apple\.com\/bill|icloud|google\s+one/i, name: (line) => {
-    const known = [/netflix/i, /spotify/i, /disney/i, /hbo/i, /prime/i, /apple/i, /icloud/i, /google/i];
-    const names = ['Streaming', 'Streaming', 'Streaming', 'Streaming', 'Streaming', 'Apple', 'iCloud', 'Google One'];
+  { kind: 'streaming', re: /netflix|spotify|disney\+|hbo|prime\s+video|amazon\s*prime|amazonprimesub|apple\.com\/bill|icloud|google\s+one/i, name: (line) => {
+    const known = [/netflix/i, /spotify/i, /disney/i, /hbo/i, /prime|amazon/i, /apple/i, /icloud/i, /google/i];
+    const names = ['Streaming', 'Streaming', 'Streaming', 'Streaming', 'Amazon Prime', 'Apple', 'iCloud', 'Google One'];
     const i = known.findIndex((r) => r.test(line));
     return i >= 0 ? names[i] : 'Suscripción';
   } },
@@ -72,6 +83,18 @@ export function normalizeText(text) {
   return String(text ?? '')
     .replace(/\r\n?/g, '\n')
     .replace(/[\u00a0\u202f\u2007]/g, ' ')
+    // PDF.js a veces separa con espacios la letra acentuada: "m í nimo", "ú ltimos",
+    // "inter é s". Se unen solo fragmentos que parecen una sola palabra; no se tocan
+    // palabras completas ya acentuadas ("información de").
+    .replace(/\b([A-Za-z]+)\s+([áéíóúüñÁÉÍÓÚÜÑ])\s+([A-Za-z]+)\b/g, (full, a, acc, b) => {
+      const first = a.length;
+      const last = b.length;
+      const safeShort = first === 1 ? !/^[aeouy]$/i.test(a) : first === 2 && !/^(de|la|el|en|un|mi|tu|su|lo|al|es|se|no|si|ya|ni|da|ve)$/i.test(a);
+      if (last === 1 || (safeShort && last >= 2)) return a + acc + b;
+      return full;
+    })
+    .replace(/(^|\s)([áéíóúüñÁÉÍÓÚÜÑ])\s+([A-Za-z]+)/g, '$1$2$3')
+    .replace(/([A-Za-z]+)\s+([áéíóúüñÁÉÍÓÚÜÑ])(?=[\s).,;:]|$)/g, '$1$2')
     .replace(/[ \t]+/g, ' ')
     .replace(/ *\n */g, '\n')
     .trim();
@@ -178,37 +201,34 @@ const DATE_PATTERNS = [
 export function findAllDates(raw, { referenceYear } = {}) {
   const s = normalizeText(raw);
   const out = [];
-  const patterns = [
-    { re: /\b(\d{1,2})\s*(?:de\s+)?(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre|ene|feb|mar|abr|may|jun|jul|ago|sept|sep|oct|nov|dic)\.?\s*(?:de\s+)?(\d{2,4})\b/gi, type: 'long' },
-    { re: /\b(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})\b/g, type: 'num' },
-    { re: /\b(\d{4})-(\d{1,2})-(\d{1,2})\b/g, type: 'iso' },
-  ];
   const matches = [];
-  for (const { re, type } of patterns) {
-    let m;
-    while ((m = re.exec(s)) !== null) {
-      matches.push({ index: m.index, end: m.index + m[0].length, text: m[0], type });
-    }
+  // 1) "21 de diciembre de 2026", "21-dic-2026", "21/dic/2026", "21 dic 2026".
+  const longRe = new RegExp(`\\b(\\d{1,2})\\s*(?:de\\s+|[-/.]\\s*)?(${MONTH_ALTERNATION})\\.?\\s*(?:de\\s+|[-/.]\\s*)?(\\d{2,4})\\b`, 'gi');
+  let m;
+  while ((m = longRe.exec(s)) !== null) {
+    const mo = MONTHS[stripAccents(m[2].toLowerCase())];
+    const iso = mo ? makeISO(Number(m[3]), mo, Number(m[1])) : null;
+    if (iso) matches.push({ index: m.index, end: m.index + m[0].length, iso });
+  }
+  // 2) dd/mm/aaaa (también con guiones o puntos).
+  const numRe = /\b(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})\b/g;
+  while ((m = numRe.exec(s)) !== null) {
+    let iso = makeISO(Number(m[3]), Number(m[2]), Number(m[1]));
+    if (!iso && Number(m[1]) <= 12) iso = makeISO(Number(m[3]), Number(m[1]), Number(m[2]));
+    if (iso) matches.push({ index: m.index, end: m.index + m[0].length, iso });
+  }
+  // 3) ISO aaaa-mm-dd.
+  const isoRe = /\b(\d{4})-(\d{1,2})-(\d{1,2})\b/g;
+  while ((m = isoRe.exec(s)) !== null) {
+    const iso = makeISO(Number(m[1]), Number(m[2]), Number(m[3]));
+    if (iso) matches.push({ index: m.index, end: m.index + m[0].length, iso });
   }
   matches.sort((a, b) => a.index - b.index || b.end - a.end);
   let lastEnd = -1;
   for (const mm of matches) {
     if (mm.index < lastEnd) continue;
-    let iso = null;
-    if (mm.type === 'long') {
-      const m = /^(\d{1,2})\s*(?:de\s+)?(\S+?)\.?\s*(?:de\s+)?(\d{2,4})$/.exec(mm.text);
-      if (m) iso = makeISO(Number(m[3]), MONTHS[stripAccents(m[2].toLowerCase())], Number(m[1]));
-    } else if (mm.type === 'num') {
-      const m = /^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})$/.exec(mm.text);
-      if (m) {
-        iso = makeISO(Number(m[3]), Number(m[2]), Number(m[1]));
-        if (!iso && Number(m[1]) <= 12) iso = makeISO(Number(m[3]), Number(m[1]), Number(m[2]));
-      }
-    } else {
-      const m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(mm.text);
-      if (m) iso = makeISO(Number(m[1]), Number(m[2]), Number(m[3]));
-    }
-    if (iso) { out.push(iso); lastEnd = mm.end; }
+    out.push(mm.iso);
+    lastEnd = mm.end;
   }
   return out;
 }
@@ -239,15 +259,20 @@ export function detectBank(text) {
 
 export function extractLast4(text) {
   const t = normalizeText(text);
+  const lines = linesFromText(t);
   const patterns = [
-    /(?:terminaci[oó]n|terminacion|tarjeta(?:\s+nu)?(?:\s+de\s+cr[eé]dito)?|cuenta|n[úu]mero|no\.?)\s*[:\-]?\s*(?:[*xX•·]{2,}\s*)?(\d{4})(?!\d)/i,
+    // "Número de tarjeta: 5555444433333905" (se toman los últimos 4) o
+    // "Tarjeta titular: XXXXXXXXXXXX3905".
+    /(?:n[uú]mero\s+de\s+tarjeta|tarjeta\s+titular|tarjeta(?:\s+nu)?(?:\s+de\s+cr[eé]dito)?|terminaci[oó]n)\s*[:\-]?\s*(?:[*xX•·]{2,}\s*)?(\d{4,19})(?!\d)/i,
     /(?:[*xX•·]{2,}\s*)(\d{4})(?!\d)/,
+    /(?:n[uú]mero\s+de\s+cuenta|cuenta)\s*[:\-]?\s*(?:[*xX•·]{2,}\s*)?(\d{4,19})(?!\d)/i,
   ];
   for (const re of patterns) {
-    const m = re.exec(t);
-    if (m) {
-      const line = linesFromText(t).find((l) => re.test(l)) || m[0];
-      return { value: m[1], line };
+    for (const line of lines) {
+      const m = re.exec(line);
+      if (!m) continue;
+      const value = m[1].length > 4 ? m[1].slice(-4) : m[1];
+      return { value, line };
     }
   }
   return null;
@@ -289,10 +314,13 @@ function findLabeled(lines, patterns, kind, { referenceYear, skip } = {}) {
   for (const re of patterns) {
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      if (skip && skip(line)) continue;
       const m = re.exec(line);
       if (!m) continue;
       const rest = line.slice(m.index + m[0].length);
+      // skip recibe la línea y lo que sigue a la etiqueta: en estados a dos
+      // columnas, una misma línea puede traer la etiqueta de 12 meses pegada
+      // al importe del periodo ("Monto de comisiones + $0.00 ... 12 meses").
+      if (skip && skip(line, rest)) continue;
       let val = null;
       let sourceLine = line;
       if (kind === 'date') {
@@ -325,21 +353,30 @@ function field(value, method, label, line) {
 }
 
 function extractPeriod(lines, referenceYear) {
-  const idx = lines.findIndex((l) => /\bperiodo\b/i.test(l) || /\bdel\b.+\bal\b/i.test(l));
-  if (idx < 0) return {};
-  const combined = `${lines[idx]}${lines[idx + 1] ? ' ' + lines[idx + 1] : ''}`;
-  const ds = findAllDates(combined, { referenceYear });
-  if (ds.length >= 2) {
-    return {
-      periodStart: field(ds[0], 'leido', 'Periodo', lines[idx]),
-      periodEnd: field(ds[1], 'leido', 'Periodo', lines[idx]),
-    };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!/\bperiodo\b/i.test(line)) continue;
+    const combined = `${line}${lines[i + 1] ? ' ' + lines[i + 1] : ''}`;
+    const ds = findAllDates(combined, { referenceYear });
+    if (ds.length >= 2) {
+      return {
+        periodStart: field(ds[0], 'leido', 'Periodo', line),
+        periodEnd: field(ds[1], 'leido', 'Periodo', line),
+      };
+    }
   }
-  return {};
+  // Algunos estados usan etiquetas separadas: "Inicio del periodo" / "Fin del periodo".
+  const start = findLabeled(lines, [/\binicio\s+del\s+periodo\b/i], 'date', { referenceYear });
+  const end = findLabeled(lines, [/\bfin\s+del\s+periodo\b/i, /\bfin\s+de\s+periodo\b/i], 'date', { referenceYear });
+  const out = {};
+  if (start) out.periodStart = field(start.value, 'leido', start.label, start.line);
+  if (end) out.periodEnd = field(end.value, 'leido', end.label, end.line);
+  return out;
 }
 
 function extractCurrencyAmounts(str) {
-  const s = String(str || '');
+  // Los porcentajes ("0.00%", "58.28%") no son montos.
+  const s = String(str || '').replace(/\d+(?:[.,]\d+)?\s*%/g, ' ');
   const out = [];
   const re = /(?:MXN\s*)?\$?\s*\(?-?\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{1,2})?\)?/g;
   let m;
@@ -355,53 +392,132 @@ function extractCurrencyAmounts(str) {
   return out;
 }
 
+const MSI_HEADING_RE = /^(?:compras?\s+y\s+cargos?\s+diferidos?\s+a\s+meses\s+sin\s+intereses|cargos?\s+a\s+meses\s+sin\s+intereses|compras?\s+a\s+meses\s+sin\s+intereses|meses\s+sin\s+intereses)\b/i;
+const MSI_STOP_RE = /^(?:cargos?\s*,?\s*compras?\s+y\s+abonos?\s+regulares|detalle\s+de\s+movimientos|movimientos|resumen|notas|atenci[oó]n|total\s+de\s+movimientos|pagos\s+y\s+abonos|estado\s+de\s+cuenta|comisiones|intereses)\b/i;
+
+/** Deja solo el nombre del comercio en el texto que va antes del "X de Y". */
+function cleanMsiMerchant(raw) {
+  return String(raw || '')
+    .replace(/\b\d{1,2}\s*[-/.]\s*[A-Za-z]{3,10}\.?\s*[-/.]\s*\d{2,4}\b/g, ' ')
+    .replace(/\b\d{1,2}\s+(?:de\s+)?[A-Za-z]{3,10}\.?\s+(?:de\s+)?\d{2,4}\b/g, ' ')
+    .replace(/\b\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}\b/g, ' ')
+    .replace(/(?:MXN\s*)?\$\s*\(?-?\d[\d.,]*\)?/gi, ' ')
+    .replace(/(?:^|\s)\(?-?\d{1,3}(?:[.,]\d{3})*[.,]\d{1,2}\)?(?=\s|$)/g, ' ')
+    .replace(/[•*]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s\-–—]+|[\s\-–—]+$/g, '')
+    .trim();
+}
+
 function extractMsi(lines) {
-  const headingIdx = lines.findIndex((l) => /meses\s+sin\s+intereses|cargos\s+a\s+meses|compras?\s+a\s+meses|pago\s+diferido|cargos\s+diferidos/i.test(l));
+  const headingIdxs = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (MSI_HEADING_RE.test(lines[i])) headingIdxs.push(i);
+  }
   const plans = [];
   const usedIdx = new Set();
   let sectionFound = false;
-  let sectionEnd = -1;
-  let start = headingIdx;
-  if (start !== -1) {
-    sectionFound = true;
-    for (let i = start + 1; i < lines.length && i <= start + 45; i++) {
+  for (const headingIdx of headingIdxs) {
+    const localPlans = [];
+    let end = -1;
+    for (let i = headingIdx + 1; i < lines.length && i <= headingIdx + 60; i++) {
       const line = lines[i];
-      if (/^(movimientos|detalle\s+de\s+movimientos|total\s+de\s+movimientos|resumen|pagos\s+y\s+abonos|informaci[oó]n|notas|glosario|estado\s+de\s+cuenta|comisiones|intereses)\b/i.test(line)) { sectionEnd = i; break; }
-      if (/^(descripci[oó]n|comercio|concepto|avance|mes\s+actual|cuota|meses|monto|plan)\b/i.test(line)) continue;
+      if (MSI_STOP_RE.test(line)) { end = i; break; }
       const m = /(?<![\d\/])(\d{1,2})\s*(?:de|\/)\s*(\d{1,2})(?![\d\/])/.exec(line);
       if (!m) continue;
       const current = Number(m[1]);
       const total = Number(m[2]);
       if (!(current >= 1 && total >= current && total <= 60)) continue;
-      const amounts = extractCurrencyAmounts(line);
+      const before = line.slice(0, m.index);
+      const after = line.slice(m.index + m[0].length);
+      const beforeAmounts = extractCurrencyAmounts(before);
+      const afterAmounts = extractCurrencyAmounts(after);
+      if (!beforeAmounts.length && !afterAmounts.length) continue;
+      // Formato BBVA: fecha comercio monto_original saldo_pendiente pago_requerido X de Y tasa%.
+      // Formato de ejemplo: comercio X de Y cuota [meses].
+      let originalAmount = null;
+      let outstandingBalance = null;
       let installmentAmount = null;
-      if (amounts.length) {
-        const after = line.slice(m.index + m[0].length);
-        const afterAmounts = extractCurrencyAmounts(after);
-        installmentAmount = afterAmounts.length ? afterAmounts[0] : amounts[amounts.length - 1];
+      if (beforeAmounts.length >= 3) {
+        originalAmount = beforeAmounts[0];
+        outstandingBalance = beforeAmounts[1];
+        installmentAmount = beforeAmounts[2];
       }
-      const merchantRaw = line.slice(0, m.index).trim();
-      let merchant = merchantRaw
-        .replace(/^[•*\-–—\s]+|[•*\-–—\s]+$/g, '')
-        .replace(/\s{2,}/g, ' ')
-        .replace(/\s+\d{5,}\s*$/, '')
-        .trim();
-      merchant = merchant.replace(/\s{2,}.*$/, (m) => (m.trim() ? m : '')).trim();
+      if (afterAmounts.length) installmentAmount = afterAmounts[0];
+      else if (installmentAmount == null && beforeAmounts.length) installmentAmount = beforeAmounts[beforeAmounts.length - 1];
+      let merchant = cleanMsiMerchant(before);
       if (!merchant || merchant.length < 2) merchant = 'Compra a MSI';
-      plans.push({
-        id: `msi-${plans.length + 1}-${current}-${total}`,
+      localPlans.push({
+        id: `msi-${plans.length + localPlans.length + 1}-${current}-${total}`,
         merchant,
         current,
         total,
         installmentAmount,
+        originalAmount,
+        outstandingBalance,
         method: 'leido',
         source: { label: 'Cargos a meses sin intereses', line: redactLine(line) },
       });
-      usedIdx.add(i);
+    }
+    if (localPlans.length) {
+      plans.push(...localPlans);
+      sectionFound = true;
+      const stop = end === -1 ? Math.min(lines.length, headingIdx + 61) : end;
+      for (let k = headingIdx; k < stop; k++) usedIdx.add(k);
+      break;
     }
   }
-  if (sectionEnd === -1) sectionEnd = Math.min(lines.length, start + 45);
   return { plans, sectionFound, usedIdx };
+}
+
+/** Escenarios de pago ("El pago mínimo $748.34 103 meses $26,577.90"). */
+function extractPaymentScenarios(lines) {
+  const start = lines.findIndex((l) => /cu[aá]nto\s+pagar[ií]as\s+por\s+tus\s+compras\s+regulares/i.test(l) || /^si\s+pagas\s+mensualmente\b/i.test(l));
+  if (start < 0) return [];
+  const out = [];
+  for (let i = start + 1; i < lines.length && i <= start + 45; i++) {
+    const line = lines[i];
+    if (/^resumen\s+de\s+cargos/i.test(line) || /^distribuci[oó]n\s+de\s+tu/i.test(line) || /^saldo\s+sobre\s+el\s+que/i.test(line)) break;
+    const m = /^(el\s+pago\s+m[ií]nimo|\d+\s+veces\s+el\s+pago\s+m[ií]nimo|el\s+pago\s+para\s+no\s+generar\s+inter[eé]s(?:es)?)\s+(?:MXN\s*)?\$?\s*([\d.,]+)\s+(.+?)\s+(?:MXN\s*)?\$?\s*([\d.,]+)\s*$/i.exec(line);
+    if (!m) continue;
+    const rawLabel = m[1].replace(/\s+/g, ' ').trim();
+    const label = rawLabel.charAt(0).toUpperCase() + rawLabel.slice(1).toLowerCase();
+    const payment = parseAmount(m[2]);
+    const duration = m[3].replace(/\s+/g, ' ').trim();
+    const interest = parseAmount(m[4]);
+    if (payment == null || interest == null) continue;
+    const monthsMatch = /(\d+)\s*mes(?:es)?/i.exec(duration);
+    const months = monthsMatch ? Number(monthsMatch[1]) : (/este\s+periodo/i.test(duration) ? 0 : null);
+    out.push({
+      label, payment, duration, months, interest,
+      method: 'leido',
+      source: { label: 'Escenarios de pago', line: redactLine(line) },
+    });
+  }
+  return out;
+}
+
+/** Tasa de interés anual real: fila "Ordinarios" o etiqueta "Tasa de interés anual". */
+function extractRate(lines) {
+  for (const line of lines) {
+    if (!/ordinarios/i.test(line) || !/%/.test(line)) continue;
+    const pcts = [...line.matchAll(/(\d+(?:[.,]\d+)?)\s*%/g)].map((m) => parseAmount(m[1])).filter((n) => n != null);
+    if (pcts.length) return { value: pcts[0], line, label: 'Tasa de interés anual (intereses ordinarios)' };
+  }
+  for (let i = 0; i < lines.length; i++) {
+    if (!/tasa\s+de\s+inter[eé]s\s+anual/i.test(lines[i])) continue;
+    const windowText = lines.slice(i, i + 4).join(' ');
+    const sinIva = /sin\s+iva[^%]{0,40}?(\d+(?:[.,]\d+)?)\s*%/i.exec(windowText);
+    if (sinIva) return { value: parseAmount(sinIva[1]), line: lines[i], label: 'Tasa de interés anual (sin IVA)' };
+    const direct = /(\d+(?:[.,]\d+)?)\s*%/.exec(windowText);
+    if (direct) return { value: parseAmount(direct[1]), line: lines[i], label: 'Tasa de interés anual' };
+  }
+  for (const line of lines) {
+    if (!/tasa/i.test(line) || !/%/.test(line)) continue;
+    const m = /(\d+(?:[.,]\d+)?)\s*%/.exec(line);
+    if (m) return { value: parseAmount(m[1]), line, label: 'Tasa' };
+  }
+  return null;
 }
 
 function extractRecurring(lines, skipIdx) {
@@ -501,12 +617,22 @@ export function parseStatementText(rawText, opts = {}) {
     if (r) fields[key] = field(r.value, 'leido', r.label, r.line);
   }
 
-  const amountFields = ['statementBalance', 'noInterestPayment', 'minimumPayment', 'interest', 'fees', 'payments', 'creditLimit', 'previousBalance'];
+  const amountFields = [
+    'statementBalance', 'noInterestPayment', 'minimumPayment', 'minimumPlusDeferred',
+    'interest', 'iva', 'fees', 'payments', 'creditLimit', 'creditAvailable',
+    'totalDebt', 'msiBalance', 'previousBalance',
+  ];
+  const skipByField = {
+    // La tabla de "intereses pagados en los últimos 12 meses" no es el interés del periodo.
+    interest: (line, rest) => /no\s+generar\s+inter[eé]s|pago\s+para\s+no\s+generar|tasa\s+de\s+inter[eé]s|inter[eé]s\s+anual|moratori|puede\s+generar|pueden\s+aumentar|calculados?\s+con|saldo\s+sobre\s+el\s+que/i.test(line)
+      || /^\s*(?:pagad[oa]s?\b|en\s+los\s+[uú]ltimos|totales?\s+pagad)/i.test(rest),
+    // "Monto de comisiones totales pagadas en los últimos 12 meses" no es la comisión del periodo.
+    fees: (line, rest) => /^\s*(?:totales?\s+pagad|pagad[oa]s?\b|en\s+los\s+[uú]ltimos)/i.test(rest),
+    // "Pago mínimo + compras y cargos diferidos a meses" no es el pago mínimo.
+    minimumPayment: (line) => /pago\s+m[ií]nimo\s*\+/i.test(line),
+  };
   for (const key of amountFields) {
-    // "Pago para no generar intereses" también contiene la palabra "intereses":
-    // al buscar el interés cobrado, no debe tomarse esa línea.
-    const skip = key === 'interest' ? (line) => /no\s+generar\s+inter[eé]s/i.test(line) : undefined;
-    const r = findLabeled(lines, FIELD_PATTERNS[key], 'amount', { skip });
+    const r = findLabeled(lines, FIELD_PATTERNS[key], 'amount', { skip: skipByField[key] });
     if (r) fields[key] = field(r.value, 'leido', r.label, r.line);
   }
   // "Total a pagar" fallback for statement balance.
@@ -514,7 +640,7 @@ export function parseStatementText(rawText, opts = {}) {
     const r = findLabeled(lines, [/\btotal\s+a\s+pagar\b/i], 'amount');
     if (r) fields.statementBalance = field(r.value, 'inferido', r.label, r.line);
   }
-  const rateRes = findLabeled(lines, FIELD_PATTERNS.rate, 'percent');
+  const rateRes = extractRate(lines);
   if (rateRes) fields.rate = field(rateRes.value, 'leido', rateRes.label, rateRes.line);
 
   // Infer the pair only when one of the two is present and the other is absent.
@@ -527,6 +653,7 @@ export function parseStatementText(rawText, opts = {}) {
 
   const msiResult = extractMsi(lines);
   const recurring = extractRecurring(lines, msiResult.usedIdx);
+  const paymentScenarios = extractPaymentScenarios(lines);
 
   const issues = computeIssues(fields);
   const foundCore = ['last4', 'cutDate', 'dueDate', 'statementBalance', 'minimumPayment', 'noInterestPayment'].filter((k) => fields[k] && fields[k].value != null).length;
@@ -541,6 +668,7 @@ export function parseStatementText(rawText, opts = {}) {
     fields,
     msi: msiResult.plans,
     msiSectionFound: msiResult.sectionFound,
+    paymentScenarios,
     recurringCandidates: recurring,
     issues,
     status: issues.length === 0 ? 'completo' : 'parcial',
@@ -561,15 +689,23 @@ export function msiSummary(statement) {
   const plans = (statement?.msi || []).map((p) => {
     const cuota = p.installmentAmount != null ? p.installmentAmount : null;
     const futureCharges = p.current != null && p.total != null ? Math.max(0, p.total - p.current) : null;
-    const futureDebt = cuota != null && futureCharges != null ? Math.round(cuota * futureCharges * 100) / 100 : null;
-    const estimatedPlanTotal = cuota != null && p.total != null ? Math.round(cuota * p.total * 100) / 100 : null;
+    // BBVA publica el saldo pendiente y el monto original del plan: son más
+    // exactos que multiplicar la cuota por los meses restantes.
+    const futureDebt = p.outstandingBalance != null
+      ? p.outstandingBalance
+      : (cuota != null && futureCharges != null ? Math.round(cuota * futureCharges * 100) / 100 : null);
+    const estimatedPlanTotal = p.originalAmount != null
+      ? p.originalAmount
+      : (cuota != null && p.total != null ? Math.round(cuota * p.total * 100) / 100 : null);
     const paidSoFar = cuota != null && p.total != null && p.current != null ? Math.round(cuota * (p.current - 1) * 100) / 100 : null;
     return {
       ...p,
       cuota,
       futureCharges,
       futureDebt,
+      futureDebtMethod: p.outstandingBalance != null ? 'leido' : 'estimado',
       estimatedPlanTotal,
+      planTotalMethod: p.originalAmount != null ? 'leido' : 'estimado',
       paidSoFar,
       confidence: cuota != null && futureCharges != null ? 'estimado' : 'incompleto',
     };
@@ -621,6 +757,7 @@ export function summarizeStatement(statement, todayISO) {
     stateBalance,
     noInterest,
     minimum,
+    minimumPlusDeferred: getField(statement, 'minimumPlusDeferred'),
     dueDate,
     cutDate,
     daysToDue,
@@ -629,10 +766,29 @@ export function summarizeStatement(statement, todayISO) {
     msi,
     estimatedDebt,
     interest: getField(statement, 'interest'),
+    iva: getField(statement, 'iva'),
     fees: getField(statement, 'fees'),
     payments: getField(statement, 'payments'),
     creditLimit: getField(statement, 'creditLimit'),
+    creditAvailable: getField(statement, 'creditAvailable'),
+    totalDebt: getField(statement, 'totalDebt'),
+    msiBalance: getField(statement, 'msiBalance'),
     rate: getField(statement, 'rate'),
+    interestCost: (() => {
+      const i = getField(statement, 'interest');
+      if (i == null) return null;
+      return Math.round((i + (getField(statement, 'iva') || 0)) * 100) / 100;
+    })(),
+    paymentScenarios: statement?.paymentScenarios || [],
+    utilization: (() => {
+      const limit = getField(statement, 'creditLimit');
+      if (limit == null || limit <= 0) return null;
+      const available = getField(statement, 'creditAvailable');
+      const debt = getField(statement, 'totalDebt');
+      const used = available != null ? limit - available : debt;
+      if (used == null) return null;
+      return Math.round((used / limit) * 10000) / 100;
+    })(),
   };
 }
 
