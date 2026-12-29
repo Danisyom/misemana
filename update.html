@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#115A45">
+<link rel="icon" type="image/png" sizes="64x64" href="./icons/favicon-64.png">
+<link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+<link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+<title>Actualizando Mi Semana…</title>
+<style>
+  :root { --bg: #F4F1EA; --surface: #FFFDF8; --ink: #18251F; --ink-soft: #3A4A41; --muted: #6A766F; --line: #E6DFD2; --primary: #115A45; --primary-ink: #F8F3E8; --accent: #C68A3E; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100dvh; display: flex; align-items: center; justify-content: center; padding: 24px 18px;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; color: var(--ink);
+    background: radial-gradient(900px 500px at 8% -8%, rgba(219, 163, 91, .18), transparent 62%), radial-gradient(800px 520px at 108% 12%, rgba(17, 90, 69, .10), transparent 58%), var(--bg); }
+  main { width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--line); border-radius: 26px; padding: 26px 22px 22px; box-shadow: 0 20px 60px rgba(24, 37, 31, .10); }
+  .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 24px; }
+  .mark { width: 38px; height: 38px; border-radius: 12px; background: var(--primary); color: var(--primary-ink); display: inline-flex; align-items: center; justify-content: center; font-family: Georgia, serif; font-weight: 700; font-size: 20px; }
+  .brand strong { display: block; font-family: Georgia, "Times New Roman", serif; font-size: 22px; line-height: 1; }
+  .brand span { display: block; font-size: 9.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); font-weight: 700; margin-top: 4px; }
+  h1 { font-family: Georgia, "Times New Roman", serif; font-weight: 700; font-size: clamp(32px, 9vw, 40px); line-height: 1.02; letter-spacing: -.025em; margin: 0 0 14px; }
+  h1 em { font-style: italic; color: var(--primary); }
+  .msg { font-size: 14px; line-height: 1.55; color: var(--ink-soft); margin: 0 0 18px; min-height: 44px; }
+  .spinner { width: 34px; height: 34px; border-radius: 50%; border: 3px solid rgba(17, 90, 69, .14); border-top-color: var(--primary); animation: spin .9s linear infinite; margin: 0 0 18px; }
+  .spinner[hidden] { display: none; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .hint { font-size: 11.5px; line-height: 1.55; color: var(--muted); margin: 0; }
+  .err { font-size: 12.5px; line-height: 1.5; color: #A9362A; margin: 12px 0 0; font-weight: 600; }
+  .actions { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; }
+  .actions[hidden] { display: none; }
+  .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 46px; padding: 12px 16px; border-radius: 15px; border: 1px solid transparent; background: var(--primary); color: var(--primary-ink); font-weight: 700; font-size: 14px; text-decoration: none; cursor: pointer; width: 100%; }
+  .btn.ghost { background: transparent; color: var(--primary); border-color: var(--line); }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand"><span class="mark" aria-hidden="true">M</span><div><strong>Mi Semana</strong><span>Actualización</span></div></div>
+  <h1>Actualizando<br><em>tu app.</em></h1>
+  <p class="msg" id="msg" role="status" aria-live="polite">Limpiando la copia anterior y descargando la versión más reciente…</p>
+  <div class="spinner" id="spin" aria-hidden="true"></div>
+  <p class="hint">Se conservan tus tarjetas, estados y memoria. Solo se limpia la caché de la app.</p>
+  <div class="actions" id="actions" hidden>
+    <a class="btn" href="./">Ir a Mi Semana</a>
+    <button class="btn ghost" type="button" id="retry">Reintentar</button>
+  </div>
+  <p class="err" id="err" hidden></p>
+  <noscript><p class="err">Activa JavaScript para actualizar la app. Puedes abrir <a href="./">Mi Semana</a> directamente.</p></noscript>
+</main>
+<script>
+(function () {
+  var msg = document.getElementById('msg');
+  var err = document.getElementById('err');
+  var spin = document.getElementById('spin');
+  var actions = document.getElementById('actions');
+  var retry = document.getElementById('retry');
+  var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
+  // Archivos de la app: se piden con cache:'reload' para refrescar también la
+  // caché HTTP del navegador (GitHub Pages usa max-age=600 y podía servir lo viejo).
+  var ASSETS = ['./index.html', './styles.css', './manifest.webmanifest', './js/app.js', './js/parser.js', './js/pdf-text.js', './js/db.js', './js/demo.js', './sw.js', './icons/icon-192.png', './icons/icon-512.png', './icons/favicon-64.png'];
+  retry.addEventListener('click', function () { location.reload(); });
+  (async function () {
+    try {
+      if (!navigator.onLine) throw new Error('Sin conexión');
+      msg.textContent = 'Quitando la copia anterior…';
+      if ('serviceWorker' in navigator) {
+        var regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map(function (r) { return r.unregister().catch(function () { return false; }); }));
+      }
+      if (window.caches) {
+        var keys = await caches.keys();
+        await Promise.all(keys.map(function (k) { return caches.delete(k).catch(function () { return false; }); }));
+      }
+      msg.textContent = 'Descargando la versión más reciente…';
+      var warm = Promise.allSettled(ASSETS.map(function (u) { return fetch(u, { cache: 'reload' }).catch(function () { return null; }); }));
+      await Promise.race([warm, sleep(9000)]);
+      // Que no quede nada de la copia vieja antes de navegar.
+      if (window.caches) {
+        var keys2 = await caches.keys();
+        await Promise.all(keys2.map(function (k) { return caches.delete(k).catch(function () { return false; }); }));
+      }
+      msg.textContent = 'Listo. Abriendo Mi Semana…';
+      await sleep(250);
+      location.replace('./?v=' + Date.now());
+    } catch (e) {
+      spin.hidden = true;
+      msg.textContent = 'No pude actualizar automáticamente.';
+      err.hidden = false;
+      err.textContent = 'Revisa tu conexión a internet y toca Reintentar. Tus datos siguen guardados.';
+      actions.hidden = false;
+    }
+  })();
+})();
+</script>
+</body>
+</html>

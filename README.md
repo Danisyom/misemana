@@ -18,6 +18,7 @@
 - **Respaldo:** exportar e importar un JSON con tarjetas, estados, MSI y eventos. Se puede fusionar o reemplazar. No incluye PDFs.
 - **Datos de ejemplo** para conocer la app sin usar estados reales.
 - **Funciona sin internet** después de la primera carga (service worker). La importación de PDFs también es local.
+- **Se actualiza sola (v0.2.1):** con internet, el service worker sirve primero la versión más reciente y guarda copia para cuando no hay red. La app busca actualizaciones al abrir y al volver a primer plano.
 
 ## Qué no hace todavía
 
@@ -35,6 +36,16 @@
 4. Revisa lo que encontró, corrige lo que haga falta y toca **Guardar estado**.
 
 Puedes importar varios estados (de la misma tarjeta en meses distintos o de varias tarjetas). Los estados más recientes alimentan "Tu situación"; los anteriores quedan en el historial y ayudan a confirmar cargos recurrentes.
+
+## Actualizaciones
+
+La app se actualiza sola cuando hay internet: al abrirla o volver a ella descarga la versión más reciente y conserva una copia para funcionar sin conexión. Si ya tenías una versión anterior instalada y todavía ves la vieja:
+
+1. Abre **https://danisyom.github.io/misemana/update.html** en el mismo navegador donde usas la app (Chrome o Edge).
+2. La página dice “Actualizando Mi Semana…”, limpia la caché de la app y vuelve a abrirla. **No borra tus tarjetas, estados ni memoria.**
+3. Comprueba en **Ajustes → Acerca de Mi Semana** que diga **App 0.2.1 · Lector local 1a-0.2**.
+
+También puedes usar **Ajustes → Forzar actualización de la app** (hace lo mismo desde dentro de la app).
 
 ## Privacidad
 

@@ -14,7 +14,7 @@ import {
 import { extractPdfText, isPasswordError } from './pdf-text.js';
 
 const PHASE = 'Fase 1A';
-const APP_VERSION = '0.2.0';
+const APP_VERSION = '0.2.1';
 const MONTHS_SHORT = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 
@@ -947,6 +947,8 @@ function renderAjustes() {
       <p class="muted">Lo siguiente: estados de débito, presupuesto automático, plan de pagos, MSI reconstruidos, contratos detectados e IA que entiende tu situación.</p>
       <p class="fineprint fineprint-left">Para instalarla en tu teléfono: en Chrome o Edge, menú ⋮ → <em>Agregar a pantalla de inicio</em> o <em>Instalar app</em>.</p>
       <p class="fineprint fineprint-left">Lector local: ${PARSER_VERSION} · App: ${APP_VERSION} · Sin conexión con bancos.</p>
+      <a class="btn btn-soft btn-block" href="./update.html">${icon('download', 18)} Forzar actualización de la app</a>
+      <p class="fineprint fineprint-left">Si ya salió una versión nueva y todavía no la ves, esto limpia la caché de la app y la recarga. Tus tarjetas, estados y memoria se conservan.</p>
     </section>
     <section class="settings-danger">
       <button type="button" class="btn btn-danger-ghost btn-block" data-action="reset-all">${icon('trash', 17)} Borrar todos mis datos</button>
@@ -1500,7 +1502,21 @@ async function registerSW() {
   if (!('serviceWorker' in navigator)) return;
   if (!/^https?:$/.test(location.protocol)) return;
   try {
-    await navigator.serviceWorker.register('./sw.js', { scope: './' });
+    // Si ya había un service worker controlando la página, al activarse uno
+    // nuevo recargamos una sola vez para mostrar la versión recién publicada.
+    const hadController = !!navigator.serviceWorker.controller;
+    let reloading = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || reloading) return;
+      reloading = true;
+      location.reload();
+    });
+    const reg = await navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' });
+    // Buscar actualización al arrancar y cada vez que la app vuelve a primer plano.
+    reg.update().catch(() => {});
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') reg.update().catch(() => {});
+    });
   } catch (e) {
     console.warn('Service worker no registrado:', e?.message || e);
   }

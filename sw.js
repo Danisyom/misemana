@@ -1,5 +1,6 @@
-// Mi Semana — service worker. Cachea la app para usarla sin internet.
-const VERSION = 'mi-semana-1a-v3';
+// Mi Semana — service worker. Cachea la app para usarla sin internet y
+// prioriza la red cuando hay conexión para que las actualizaciones lleguen solas.
+const VERSION = 'mi-semana-1a-v4';
 const CORE = [
   './',
   './index.html',
@@ -20,15 +21,21 @@ const CORE = [
 ];
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(VERSION).then((cache) => cache.addAll(CORE)).then(() => self.skipWaiting())
-  );
+  event.waitUntil((async () => {
+    const cache = await caches.open(VERSION);
+    // 'reload' ignora la caché HTTP del navegador (GitHub Pages usa max-age=600).
+    // Sin esto, una versión nueva podía heredar archivos viejos de la versión anterior.
+    await cache.addAll(CORE.map((url) => new Request(url, { cache: 'reload' })));
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== VERSION).map((k) => caches.delete(k)))).then(() => self.clients.claim())
-  );
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.filter((k) => k !== VERSION).map((k) => caches.delete(k)));
+    await self.clients.claim();
+  })());
 });
 
 self.addEventListener('fetch', (event) => {
@@ -38,13 +45,15 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   event.respondWith((async () => {
     const cache = await caches.open(VERSION);
-    const cached = await cache.match(req, { ignoreSearch: true });
-    if (cached) return cached;
     try {
-      const res = await fetch(req);
+      // Red primero (revalidando): con internet siempre se sirve lo más reciente.
+      const res = await fetch(req, { cache: 'no-cache' });
       if (res && res.ok) cache.put(req, res.clone()).catch(() => {});
       return res;
     } catch (err) {
+      // Sin internet: lo último que se guardó.
+      const cached = await cache.match(req, { ignoreSearch: true });
+      if (cached) return cached;
       if (req.mode === 'navigate') {
         const shell = await cache.match('./index.html');
         if (shell) return shell;
