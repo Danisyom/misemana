@@ -1,0 +1,1384 @@
+// Mi Semana — Fase 1A
+// PWA local-first: lee un estado de crédito PDF (Nu/BBVA) en el teléfono,
+// arma "Mi situación" de deuda y guarda memoria + respaldo. Sin servidores,
+// sin subir PDFs, sin pedir contraseñas bancarias.
+import {
+  parseStatementText, summarizeStatement, aggregateRecurring, computeIssues,
+  getField, formatSpanishDate, msiSummary, parseAmount, parseDate,
+  PARSER_VERSION,
+} from './parser.js';
+import { buildDemoText, localISO } from './demo.js';
+import {
+  loadAll, dbPut, dbDelete, setMeta, replaceAll, clearAll, mergeBackup,
+} from './db.js';
+import { extractPdfText, isPasswordError } from './pdf-text.js';
+
+const PHASE = 'Fase 1A';
+const APP_VERSION = '0.1.0';
+const MONTHS_SHORT = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+const MAX_PDF_BYTES = 25 * 1024 * 1024;
+
+const EDIT_FIELDS = [
+  { key: 'last4', label: 'Tarjeta (últimos 4)', type: 'last4', placeholder: '4821' },
+  { key: 'periodStart', label: 'Inicio del periodo', type: 'date' },
+  { key: 'periodEnd', label: 'Fin del periodo', type: 'date' },
+  { key: 'cutDate', label: 'Fecha de corte', type: 'date' },
+  { key: 'dueDate', label: 'Fecha límite de pago', type: 'date' },
+  { key: 'statementBalance', label: 'Saldo al corte', type: 'money', placeholder: '0.00' },
+  { key: 'noInterestPayment', label: 'Pago para no generar intereses', type: 'money', placeholder: '0.00' },
+  { key: 'minimumPayment', label: 'Pago mínimo', type: 'money', placeholder: '0.00' },
+  { key: 'interest', label: 'Intereses', type: 'money', placeholder: '0.00' },
+  { key: 'fees', label: 'Comisiones', type: 'money', placeholder: '0.00' },
+  { key: 'payments', label: 'Pagos y abonos', type: 'money', placeholder: '0.00' },
+  { key: 'creditLimit', label: 'Límite de crédito', type: 'money', placeholder: '0.00' },
+  { key: 'rate', label: 'Tasa de interés anual (%)', type: 'rate', placeholder: '0.00' },
+];
+const FIELD_GROUPS = [
+  { title: 'Tu tarjeta', keys: ['last4', 'periodStart', 'periodEnd', 'cutDate', 'dueDate'] },
+  { title: 'Saldos e intereses', keys: ['statementBalance', 'noInterestPayment', 'minimumPayment', 'interest', 'fees', 'payments', 'creditLimit', 'rate'] },
+];
+const FIELD_NAMES = Object.fromEntries(EDIT_FIELDS.map((f) => [f.key, f.label]));
+FIELD_NAMES.rate = 'Tasa de interés anual';
+FIELD_NAMES.bank = 'Banco';
+FIELD_NAMES.previousBalance = 'Saldo anterior';
+
+const ICONS = {
+  situacion: '<path d="M3 12h4l2.5-7 4 14L16 12h5"/>',
+  deudas: '<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M3 10h18M7 15h4"/>',
+  memoria: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  ajustes: '<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>',
+  upload: '<path d="M12 15V4m0 0L8 8m4-4l4 4M5 20h14"/>',
+  check: '<path d="M5 12l4 4L19 6"/>',
+  alert: '<path d="M12 4l9 16H3L12 4z"/><path d="M12 10v4M12 17h.01"/>',
+  chevronRight: '<path d="M9 5l7 7-7 7"/>',
+  arrowLeft: '<path d="M19 12H5m0 0l6-6m-6 6l6 6"/>',
+  close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  shield: '<path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6l7-3z"/><path d="M9 12l2 2 4-4"/>',
+  lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 018 0v3"/>',
+  spark: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/>',
+  download: '<path d="M12 4v12m0 0l-4-4m4 4l4-4M5 20h14"/>',
+  trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/>',
+  pencil: '<path d="M4 20h4L18.5 9.5a2.1 2.1 0 00-3-3L5 17v3z"/><path d="M14 8l2 2"/>',
+  archive: '<rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11h14V8M10 12h4"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+  calendar: '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M8 3v4M16 3v4M3 10h18"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  home: '<path d="M4 11l8-7 8 7v9a1 1 0 01-1 1h-5v-6h-4v6H5a1 1 0 01-1-1v-9z"/>',
+  file: '<path d="M7 3h7l4 4v14H7z"/><path d="M14 3v4h4M10 12h5M10 16h5"/>',
+};
+
+function icon(name, size = 20) {
+  return `<svg class="ico" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.info}</svg>`;
+}
+
+function logo(size = 36) {
+  return `<svg class="logo" width="${size}" height="${size}" viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#115A45"/><path d="M10.5 27.5V13l9.5 8.2 9.5-8.2v14.5" fill="none" stroke="#FAF6EC" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="29.8" cy="10.8" r="2.3" fill="#DBA35B"/></svg>`;
+}
+
+// ---------- Utilidades ----------
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function uid(prefix = 'id') {
+  if (globalThis.crypto && typeof crypto.randomUUID === 'function') return `${prefix}-${crypto.randomUUID()}`;
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+function todayISO() { return localISO(new Date()); }
+function fmtMoney(n) {
+  if (n == null || typeof n !== 'number' || !Number.isFinite(n)) return '—';
+  try {
+    return new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n).replace(/\u00a0/g, ' ');
+  } catch { return `$${n.toFixed(2)}`; }
+}
+function parseISODate(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''));
+  if (!m) return null;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+function fmtDate(iso, { year = true } = {}) {
+  const d = parseISODate(iso);
+  if (!d) return '—';
+  return `${d.getDate()} ${MONTHS_SHORT[d.getMonth()]}${year ? ' ' + d.getFullYear() : ''}`;
+}
+function fmtDateLong(iso) { return formatSpanishDate(iso) || '—'; }
+function fmtDateTime(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${d.getDate()} ${MONTHS_SHORT[d.getMonth()]} ${d.getFullYear()} · ${hh}:${mm}`;
+}
+function plural(n, one, many) { return `${n} ${n === 1 ? one : many}`; }
+function daysLabel(sum) {
+  if (sum.daysToDue == null) return { text: 'Sin fecha en el estado', cls: 'sin-fecha' };
+  const n = sum.daysToDue;
+  if (n < 0) return { text: `Venció hace ${plural(Math.abs(n), 'día', 'días')}`, cls: 'pasada' };
+  if (n === 0) return { text: 'Vence hoy', cls: 'hoy' };
+  if (n === 1) return { text: 'Vence mañana', cls: 'proxima' };
+  return { text: `Vence en ${n} días`, cls: 'proxima' };
+}
+function bankName(code, fallback) {
+  const map = { bbva: 'BBVA', nu: 'Nu', banamex: 'Banamex', revolut: 'Revolut' };
+  return fallback || map[code] || 'Banco';
+}
+function bankMark(code, size = 'md') {
+  const map = { bbva: ['B', '#143C7A'], nu: ['N', '#6B3FA0'], banamex: ['B', '#1B4F91'], revolut: ['R', '#1F2933'] };
+  const [letter, bg] = map[code] || [(bankName(code)[0] || 'B'), '#115A45'];
+  return `<span class="bank-mark bank-mark-${size}" style="background:${bg}" aria-hidden="true">${esc(letter)}</span>`;
+}
+function cardLabel(card) {
+  if (!card) return 'Tarjeta';
+  const name = bankName(card.bank, card.bankName);
+  return card.last4 ? `${name} •••• ${card.last4}` : `${name} (sin terminación detectada)`;
+}
+function tag(method) {
+  const map = {
+    leido: ['Leído', 'tag-leido', 'Dato leído directamente del estado de cuenta.'],
+    inferido: ['Inferido', 'tag-inferido', 'La app lo dedujo de un patrón o de otro dato del estado.'],
+    estimado: ['Estimado', 'tag-estimado', 'Es un cálculo o una estimación; no viene escrito en el estado.'],
+    calculado: ['Calculado', 'tag-calculado', 'Calculado por la app a partir de los datos del estado.'],
+    corregido: ['Corregido', 'tag-corregido', 'Dato corregido por ti.'],
+    falta: ['Falta', 'tag-falta', 'No se encontró en el texto de este estado.'],
+  };
+  const [label, cls, title] = map[method] || map.inferido;
+  return `<span class="tag ${cls}" title="${esc(title)}">${esc(label)}</span>`;
+}
+function valueOf(field) {
+  if (field == null) return null;
+  return typeof field === 'object' && 'value' in field ? field.value : field;
+}
+function fieldValueText(key, field) {
+  const v = valueOf(field);
+  if (v == null || v === '') return null;
+  if (key === 'last4') return `•••• ${v}`;
+  if (key === 'periodStart' || key === 'periodEnd' || key === 'cutDate' || key === 'dueDate') return fmtDate(v);
+  if (key === 'rate') return `${v}%`;
+  if (key === 'previousBalance' || ['statementBalance', 'noInterestPayment', 'minimumPayment', 'interest', 'fees', 'payments', 'creditLimit'].includes(key)) return fmtMoney(v);
+  return String(v);
+}
+
+// ---------- Estado ----------
+const state = {
+  appMode: 'empty',
+  cards: [],
+  statements: [],
+  events: [],
+  route: { tab: 'situacion' },
+  pending: null,
+  reviewEdit: false,
+  reviewError: '',
+  returnHash: '#situacion',
+  toastTimer: null,
+};
+
+// ---------- Diálogos ----------
+function modalBase(html) {
+  const dlg = document.getElementById('modal');
+  dlg.innerHTML = html;
+  dlg.oncancel = null;
+  dlg.onclick = null;
+  if (!dlg.open) dlg.showModal();
+  return dlg;
+}
+function closeModal() {
+  const dlg = document.getElementById('modal');
+  if (dlg.open) dlg.close();
+}
+function confirmModal({ title, body, confirmLabel = 'Aceptar', cancelLabel = 'Cancelar', danger = false }) {
+  return new Promise((resolve) => {
+    const dlg = modalBase(`
+      <div class="modal-card">
+        <h2 class="modal-title">${esc(title)}</h2>
+        <div class="modal-body">${body}</div>
+        <div class="modal-actions">
+          <button type="button" class="btn ${danger ? 'btn-danger' : 'btn-primary'}" id="modalConfirm">${esc(confirmLabel)}</button>
+          <button type="button" class="btn btn-secondary" id="modalCancel">${esc(cancelLabel)}</button>
+        </div>
+      </div>`);
+    let done = false;
+    const finish = (v) => { if (done) return; done = true; closeModal(); resolve(v); };
+    dlg.querySelector('#modalConfirm').addEventListener('click', () => finish(true));
+    dlg.querySelector('#modalCancel').addEventListener('click', () => finish(false));
+    dlg.oncancel = (e) => { e.preventDefault(); finish(false); };
+    dlg.onclick = (e) => { if (e.target === dlg) finish(false); };
+    dlg.querySelector('#modalConfirm').focus();
+  });
+}
+function infoModal({ title, body, actions = [] }) {
+  return new Promise((resolve) => {
+    const buttons = actions.map((a, i) => `<button type="button" class="btn ${a.style === 'primary' ? 'btn-primary' : a.style === 'danger' ? 'btn-danger' : 'btn-secondary'}" data-modal-value="${esc(a.value)}" data-modal-index="${i}">${esc(a.label)}</button>`).join('');
+    const dlg = modalBase(`
+      <div class="modal-card">
+        <h2 class="modal-title">${esc(title)}</h2>
+        <div class="modal-body">${body}</div>
+        <div class="modal-actions">${buttons}</div>
+      </div>`);
+    let done = false;
+    const finish = (v) => { if (done) return; done = true; closeModal(); resolve(v); };
+    dlg.querySelectorAll('[data-modal-value]').forEach((b) => b.addEventListener('click', () => finish(b.getAttribute('data-modal-value'))));
+    dlg.oncancel = (e) => { e.preventDefault(); finish(null); };
+    dlg.onclick = (e) => { if (e.target === dlg) finish(null); };
+    const first = dlg.querySelector('.modal-actions .btn');
+    if (first) first.focus();
+  });
+}
+function alertModal({ title, message, buttonLabel = 'Entendido' }) {
+  return infoModal({
+    title,
+    body: `<p>${message}</p>`,
+    actions: [{ label: buttonLabel, value: 'ok', style: 'primary' }],
+  });
+}
+function passwordModal({ retry = false }) {
+  return new Promise((resolve) => {
+    const dlg = modalBase(`
+      <form class="modal-card" id="pwdForm" novalidate>
+        <h2 class="modal-title">${retry ? 'Esa contraseña no abrió el PDF' : 'Este PDF está protegido'}</h2>
+        <div class="modal-body">
+          <p>Escribe la contraseña del PDF solo para abrirlo. La app no la guarda ni la envía a ningún lado.</p>
+          <label class="input-label" for="pdfPassword">Contraseña del PDF</label>
+          <input class="input" id="pdfPassword" name="password" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+          <p class="form-error" id="pwdError" hidden>Escribe la contraseña para continuar.</p>
+        </div>
+        <div class="modal-actions">
+          <button type="submit" class="btn btn-primary">Abrir PDF</button>
+          <button type="button" class="btn btn-secondary" id="pwdCancel">Cancelar</button>
+        </div>
+      </form>`);
+    let done = false;
+    const finish = (v) => { if (done) return; done = true; closeModal(); resolve(v); };
+    const form = dlg.querySelector('#pwdForm');
+    const input = dlg.querySelector('#pdfPassword');
+    const err = dlg.querySelector('#pwdError');
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const v = input.value;
+      if (!v) { err.hidden = false; input.focus(); return; }
+      finish(v);
+    });
+    dlg.querySelector('#pwdCancel').addEventListener('click', () => finish(null));
+    dlg.oncancel = (e) => { e.preventDefault(); finish(null); };
+    dlg.onclick = (e) => { if (e.target === dlg) finish(null); };
+    input.focus();
+  });
+}
+function formModal({ title, intro = '', fieldsHtml, confirmLabel = 'Guardar', cancelLabel = 'Cancelar', danger = false, validate }) {
+  return new Promise((resolve) => {
+    const dlg = modalBase(`
+      <form class="modal-card modal-card-wide" id="formModal" novalidate>
+        <h2 class="modal-title">${esc(title)}</h2>
+        <div class="modal-body">
+          ${intro ? `<p>${intro}</p>` : ''}
+          ${fieldsHtml}
+          <p class="form-error" id="formModalError" hidden></p>
+        </div>
+        <div class="modal-actions">
+          <button type="submit" class="btn ${danger ? 'btn-danger' : 'btn-primary'}">${esc(confirmLabel)}</button>
+          <button type="button" class="btn btn-secondary" id="formModalCancel">${esc(cancelLabel)}</button>
+        </div>
+      </form>`);
+    let done = false;
+    const finish = (v) => { if (done) return; done = true; closeModal(); resolve(v); };
+    const form = dlg.querySelector('#formModal');
+    const err = dlg.querySelector('#formModalError');
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const res = validate(form);
+      if (!res || !res.ok) {
+        err.textContent = (res && res.error) || 'Revisa los datos e inténtalo de nuevo.';
+        err.hidden = false;
+        return;
+      }
+      finish(res.value);
+    });
+    dlg.querySelector('#formModalCancel').addEventListener('click', () => finish(null));
+    dlg.oncancel = (e) => { e.preventDefault(); finish(null); };
+    dlg.onclick = (e) => { if (e.target === dlg) finish(null); };
+    const first = form.querySelector('input, select, textarea');
+    if (first) first.focus();
+  });
+}
+
+// ---------- Toast / Busy ----------
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  if (!el) return;
+  el.textContent = msg;
+  el.hidden = false;
+  requestAnimationFrame(() => el.classList.add('show'));
+  clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => {
+    el.classList.remove('show');
+    setTimeout(() => { el.hidden = true; }, 250);
+  }, 3800);
+}
+function showBusy(title = 'Leyendo tu estado', detail = 'Se procesa en tu teléfono; no se sube a internet.') {
+  const el = document.getElementById('busy');
+  if (!el) return;
+  el.querySelector('.busy-title').textContent = title;
+  el.querySelector('.busy-detail').textContent = detail;
+  el.hidden = false;
+}
+function hideBusy() {
+  const el = document.getElementById('busy');
+  if (el) el.hidden = true;
+}
+
+// ---------- Datos ----------
+async function loadData() {
+  const data = await loadAll();
+  state.appMode = data.appMode || 'empty';
+  state.cards = data.cards || [];
+  state.statements = data.statements || [];
+  state.events = data.events || [];
+}
+async function addEvent(type, summary, detail = {}) {
+  const ev = { id: uid('ev'), ts: new Date().toISOString(), type, summary, detail };
+  await dbPut('events', ev);
+  state.events.unshift(ev);
+  return ev;
+}
+function statementsForCard(cardId) {
+  return state.statements
+    .filter((s) => s.cardId === cardId)
+    .sort((a, b) => String(getVal(b, 'cutDate') || '').localeCompare(String(getVal(a, 'cutDate') || '')) || String(b.createdAt).localeCompare(String(a.createdAt)));
+}
+function getVal(st, key) { return getField(st, key); }
+function latestStatementForCard(cardId) { return statementsForCard(cardId)[0] || null; }
+function latestEntries() {
+  return state.cards
+    .map((card) => {
+      const st = latestStatementForCard(card.id);
+      if (!st) return null;
+      return { card, statement: st, sum: summarizeStatement(st, todayISO()) };
+    })
+    .filter(Boolean)
+    .sort((a, b) => cardLabel(a.card).localeCompare(cardLabel(b.card)));
+}
+function allPlans(entries) {
+  const out = [];
+  for (const e of entries) {
+    for (const p of e.sum.msi.plans || []) out.push({ ...p, cardLabel: cardLabel(e.card), cardId: e.card.id });
+  }
+  return out;
+}
+
+// ---------- Formularios de estado ----------
+function inputValueFor(key, field) {
+  const v = valueOf(field);
+  return v == null ? '' : String(v);
+}
+function renderEditForm(fields) {
+  return `<div class="edit-form">
+    ${FIELD_GROUPS.map((g) => `
+      <fieldset class="edit-group">
+        <legend>${esc(g.title)}</legend>
+        <div class="edit-grid">
+          ${g.keys.map((key) => {
+            const def = EDIT_FIELDS.find((f) => f.key === key);
+            if (!def) return '';
+            const val = inputValueFor(key, fields?.[key]);
+            const type = def.type === 'money' || def.type === 'rate' ? 'number' : def.type === 'date' ? 'date' : 'text';
+            const attrs = def.type === 'money' ? 'step="0.01" min="0" inputmode="decimal"' : def.type === 'rate' ? 'step="0.01" min="0" max="300" inputmode="decimal"' : def.type === 'last4' ? 'inputmode="numeric" maxlength="4" pattern="\\d{4}" autocomplete="off"' : '';
+            const placeholder = def.placeholder ? `placeholder="${esc(def.placeholder)}"` : '';
+            const cls = def.type === 'last4' || def.type === 'rate' ? ' input-short' : '';
+            return `<div class="edit-field${key === 'last4' || key === 'rate' ? ' is-short' : ''}">
+              <label class="input-label" for="edit-${key}">${esc(def.label)}</label>
+              <input class="input${cls}" id="edit-${key}" name="${key}" type="${type}" value="${esc(val)}" ${attrs} ${placeholder}>
+            </div>`;
+          }).join('')}
+        </div>
+      </fieldset>`).join('')}
+  </div>`;
+}
+function buildFieldsFromForm(form, originalFields) {
+  const fields = JSON.parse(JSON.stringify(originalFields || {}));
+  const corrections = [];
+  for (const def of EDIT_FIELDS) {
+    const input = form.elements[def.key];
+    if (!input) continue;
+    const raw = String(input.value ?? '').trim();
+    const orig = originalFields?.[def.key] ?? null;
+    const origVal = orig ? valueOf(orig) : null;
+    let val = null;
+    if (raw !== '') {
+      if (def.type === 'last4') {
+        const digits = raw.replace(/\D/g, '');
+        if (!/^\d{4}$/.test(digits)) return { ok: false, error: 'La terminación de la tarjeta debe tener 4 dígitos.' };
+        val = digits;
+      } else if (def.type === 'date') {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(raw) || parseDate(raw) !== raw) return { ok: false, error: `${def.label}: fecha inválida.` };
+        val = raw;
+      } else if (def.type === 'money') {
+        const n = parseAmount(raw);
+        if (n == null || !Number.isFinite(n) || n < 0) return { ok: false, error: `${def.label}: escribe un monto válido (mayor o igual a 0).` };
+        val = Math.round(n * 100) / 100;
+      } else if (def.type === 'rate') {
+        const n = parseAmount(raw);
+        if (n == null || !Number.isFinite(n) || n < 0 || n > 300) return { ok: false, error: `${def.label}: escribe una tasa entre 0 y 300.` };
+        val = n;
+      }
+    }
+    const same = (origVal == null && val == null) || (typeof origVal === 'number' && typeof val === 'number' ? Math.abs(origVal - val) < 0.005 : String(origVal ?? '') === String(val ?? ''));
+    if (raw === '' && origVal == null) continue;
+    if (!same) {
+      corrections.push({ field: def.key, label: def.label });
+      if (val == null) delete fields[def.key];
+      else fields[def.key] = { value: val, method: 'corregido', source: { label: 'Corregido por ti', line: 'Dato corregido manualmente.' } };
+    }
+  }
+  const ps = valueOf(fields.periodStart); const pe = valueOf(fields.periodEnd);
+  if (ps && pe && ps > pe) return { ok: false, error: 'El inicio del periodo no puede ser posterior a su fin.' };
+  return { ok: true, fields, corrections };
+}
+function statusFromFields(fields) {
+  const issues = computeIssues(fields);
+  return { issues, status: issues.length ? 'parcial' : 'completo' };
+}
+
+// ---------- Render: piezas ----------
+function topbarMain() {
+  return `<header class="topbar">
+    <a class="brand" href="#situacion" data-nav="#situacion" aria-label="Mi Semana, ir a situación">${logo(36)}<span class="brand-text"><span class="brand-name">Mi Semana</span><span class="brand-sub">Tu dinero, en claro</span></span></a>
+    <span class="phase-pill">${PHASE}</span>
+  </header>`;
+}
+function topbarBack(backHash, backLabel, { action = null } = {}) {
+  return `<header class="topbar topbar-sub">
+    <button type="button" class="back-btn" ${action ? `data-action="${esc(action)}"` : `data-nav="${esc(backHash)}"`}>${icon('arrowLeft', 18)}<span>${esc(backLabel)}</span></button>
+    <span class="phase-pill">${PHASE}</span>
+  </header>`;
+}
+function demoBanner() {
+  if (state.appMode !== 'demo') return '';
+  return `<div class="demo-banner" role="status">${icon('spark', 16)}<span><strong>Datos de ejemplo.</strong> No son tus finanzas reales.</span><button type="button" class="link-btn" data-action="exit-demo">Salir</button></div>`;
+}
+function bottomNav(active = 'situacion') {
+  const items = [
+    ['situacion', 'Situación', 'situacion'],
+    ['deudas', 'Deudas', 'deudas'],
+    ['memoria', 'Memoria', 'memoria'],
+    ['ajustes', 'Ajustes', 'ajustes'],
+  ];
+  return `<nav class="bottom-nav" aria-label="Navegación principal">
+    ${items.map(([tab, label, ic]) => `<a class="nav-item${active === tab ? ' active' : ''}" href="#${tab}" data-nav="#${tab}" ${active === tab ? 'aria-current="page"' : ''}>
+      <span class="nav-ico">${icon(ic, 21)}</span><span>${label}</span>
+    </a>`).join('')}
+  </nav>`;
+}
+function fieldRow(key, field, { compact = false } = {}) {
+  const val = fieldValueText(key, field);
+  const missing = val == null;
+  const method = field?.method || (missing ? 'falta' : 'leido');
+  return `<div class="field-row${missing ? ' is-missing' : ''}">
+    <div class="field-main"><span class="field-label">${esc(FIELD_NAMES[key] || key)}</span><span class="field-value">${missing ? 'No encontrado' : esc(val)}</span></div>
+    <div class="field-side">${tag(method)}</div>
+  </div>`;
+}
+function renderFields(fields, { extraKeys = [] } = {}) {
+  const groups = FIELD_GROUPS.map((g) => {
+    const keys = [...g.keys, ...(g.title === 'Saldos e intereses' ? extraKeys.filter((k) => !g.keys.includes(k)) : [])];
+    return `<div class="field-group">
+      <div class="field-group-title">${esc(g.title)}</div>
+      ${keys.map((k) => fieldRow(k, fields?.[k])).join('')}
+    </div>`;
+  }).join('');
+  return `<div class="fields">${groups}</div>`;
+}
+function renderSources(fields, { title = 'Ver de dónde salió cada dato' } = {}) {
+  const rows = [];
+  for (const [key, label] of Object.entries(FIELD_NAMES)) {
+    const f = fields?.[key];
+    if (!f) continue;
+    const line = f.source?.line;
+    if (!line) continue;
+    rows.push(`<div class="source-row"><div class="source-head"><span>${esc(label)}</span>${tag(f.method)}</div><code>${esc(line)}</code></div>`);
+  }
+  if (!rows.length) return '';
+  return `<details class="sources"><summary>${icon('file', 16)}<span>${esc(title)}</span>${icon('chevronRight', 16)}</summary><div class="source-list">${rows.join('')}</div></details>`;
+}
+function renderMsiPlans(plans, { emptyText = 'No detecté cargos a meses sin intereses.' } = {}) {
+  if (!plans || !plans.length) return `<div class="empty-note">${icon('info', 18)}<span>${esc(emptyText)}</span></div>`;
+  return `<div class="msi-list">${plans.map((p) => {
+    const pct = p.total ? Math.min(100, Math.round((p.current / p.total) * 100)) : 0;
+    const footLeft = p.futureCharges != null ? `Faltan ${plural(p.futureCharges, 'cuota', 'cuotas')} por cargar` : 'Cuotas futuras por calcular';
+    const footRight = p.futureDebt != null ? `Deuda futura estimada ${fmtMoney(p.futureDebt)}` : 'Monto de cuota no detectado';
+    return `<article class="msi-card">
+      <div class="msi-top">
+        <div class="msi-main">
+          <div class="msi-merchant">${esc(p.merchant)}</div>
+          <div class="msi-meta">${p.cardLabel ? esc(p.cardLabel) + ' · ' : ''}Cuota ${p.current} de ${p.total}</div>
+        </div>
+        <div class="msi-cuota">${p.cuota != null ? fmtMoney(p.cuota) : '—'}<span>/mes</span></div>
+      </div>
+      <div class="progress" aria-label="Avance del plan ${p.current} de ${p.total}" role="img"><span style="width:${pct}%"></span></div>
+      <div class="msi-foot"><span>${esc(footLeft)}</span><span>${esc(footRight)}</span></div>
+      <div class="msi-tags">${tag('leido')}${p.futureDebt != null ? tag('estimado') : tag('falta')}</div>
+    </article>`;
+  }).join('')}</div>`;
+}
+function renderRecurring(items, { emptyText = 'No detecté cargos recurrentes conocidos en tus estados.' } = {}) {
+  if (!items || !items.length) return `<div class="empty-note">${icon('info', 18)}<span>${esc(emptyText)}</span></div>`;
+  return `<div class="recurring-list">${items.map((c) => {
+    const isRec = c.status === 'recurrente';
+    const sub = c.periodCount ? `${isRec ? 'Recurrente' : 'Candidato'} · visto en ${plural(c.periodCount, 'estado', 'estados')}` : 'Detectado en este estado';
+    const ic = c.keyword === 'smartfit' ? 'situacion' : c.keyword === 'seguro' ? 'shield' : c.keyword === 'streaming' ? 'spark' : 'file';
+    return `<div class="recurring-row">
+      <span class="recurring-ico">${icon(ic, 18)}</span>
+      <div class="recurring-main"><div class="recurring-name">${esc(c.merchant)}${c.cardLabel ? `<span class="recurring-card">${esc(c.cardLabel)}</span>` : ''}</div><div class="recurring-sub">${esc(sub)}</div></div>
+      <div class="recurring-right"><span class="recurring-amount">${fmtMoney(c.amount)}</span>${tag('inferido')}</div>
+    </div>`;
+  }).join('')}</div>`;
+}
+function reviewNote() {
+  return '';
+}
+
+// ---------- Vistas ----------
+function renderEmpty() {
+  return `<div class="onboarding">
+    ${topbarMain()}
+    <main class="page onboarding-page">
+      <p class="eyebrow">Tu dinero, sin interrogatorios</p>
+      <h1 class="display">Tu deuda,<br><em>en claro.</em></h1>
+      <p class="lede">Comparte un estado de cuenta de crédito en PDF. La app lo lee en tu teléfono y te muestra tu saldo real, tu próximo pago, tus MSI y lo que estás pagando de intereses. Sin capturar nada.</p>
+      <div class="onboard-card card">
+        <div class="onboard-card-top"><span class="mini-label">Lo que la app va a leer por ti</span>${tag('leido')}</div>
+        <div class="onboard-lines">
+          <div><span>Saldo al corte</span><strong>de tu PDF</strong></div>
+          <div><span>Próximo pago</span><strong>con fecha</strong></div>
+          <div><span>MSI</span><strong>cuota X de Y</strong></div>
+          <div><span>Intereses</span><strong>lo que pagas</strong></div>
+        </div>
+        <div class="onboard-card-foot">${icon('spark', 16)} <span>Todo con su fuente, para que sepas de dónde salió cada cifra.</span></div>
+      </div>
+      <div class="btn-stack">
+        <button type="button" class="btn btn-primary btn-lg" data-action="import-pdf">${icon('upload', 20)} Importar estado de cuenta (PDF)</button>
+        <button type="button" class="btn btn-ghost" data-action="load-demo">Probar con datos de ejemplo</button>
+      </div>
+      <p class="onboard-restore"><button type="button" class="link-btn" data-action="import-backup">¿Ya tienes un respaldo? Impórtalo aquí</button></p>
+      <ul class="trust-list">
+        <li>${icon('lock', 19)}<span><strong>Se lee en tu teléfono.</strong> El PDF no se sube a internet ni se guarda.</span></li>
+        <li>${icon('shield', 19)}<span><strong>Sin contraseñas bancarias.</strong> No nos conectamos a tu banco.</span></li>
+        <li>${icon('spark', 19)}<span><strong>Cero formularios.</strong> No capturas presupuesto, gastos ni tarjetas.</span></li>
+      </ul>
+      <section class="phase-note card">
+        <div class="eyebrow">${PHASE} · lo que ya hace</div>
+        <p>Lee estados de crédito de <strong>Nu y BBVA</strong> y arma tu situación de deuda: saldo, corte, pago, intereses, MSI y cargos recurrentes.</p>
+        <p class="muted">Lo siguiente: estados de débito, presupuesto automático, conciliación y plan de pagos.</p>
+      </section>
+      <p class="fineprint">¿Cómo consigo mi estado? En la app de tu banco: <em>Estado de cuenta → Descargar PDF</em>. Guárdalo y compártelo aquí. Si está protegido, te pediremos su contraseña solo para abrirlo.</p>
+    </main>
+  </div>`;
+}
+
+function renderHome() {
+  const entries = latestEntries();
+  if (!entries.length) return '';
+  const incomplete = entries.some((e) => e.sum.estimatedDebt == null || e.sum.msi.incomplete);
+  const knownDebt = entries.reduce((s, e) => s + (e.sum.estimatedDebt ?? 0), 0);
+  const hasAnyDebt = entries.some((e) => e.sum.estimatedDebt != null);
+  const totalBalance = entries.reduce((s, e) => s + (e.sum.stateBalance ?? 0), 0);
+  const totalFutureMsi = entries.reduce((s, e) => s + (e.sum.msi.futureDebt ?? 0), 0);
+  const anyBalance = entries.some((e) => e.sum.stateBalance != null);
+  const interestValues = entries.map((e) => e.sum.interest).filter((v) => v != null);
+  const feeValues = entries.map((e) => e.sum.fees).filter((v) => v != null);
+  const minValues = entries.map((e) => e.sum.minimum).filter((v) => v != null);
+  const interestTotal = interestValues.length ? interestValues.reduce((a, b) => a + b, 0) : null;
+  const feeTotal = feeValues.length ? feeValues.reduce((a, b) => a + b, 0) : null;
+  const minTotal = minValues.length ? minValues.reduce((a, b) => a + b, 0) : null;
+  const sourceBits = entries.map((e) => `${cardLabel(e.card)} (corte ${fmtDate(e.sum.cutDate)})`).join(' · ');
+  const plans = allPlans(entries);
+  const recurring = aggregateRecurring(state.statements);
+  // etiquetar recurrente con la tarjeta
+  for (const r of recurring) {
+    const ids = new Set(r.statements || []);
+    const labels = [];
+    for (const c of state.cards) {
+      if ((state.statements || []).some((s) => s.id && ids.has(s.id) && s.cardId === c.id)) labels.push(cardLabel(c));
+    }
+    if (labels.length === 1) r.cardLabel = labels[0];
+    else if (labels.length > 1) r.cardLabel = `${labels.length} tarjetas`;
+  }
+  const issues = [];
+  for (const e of entries) {
+    if (e.statement.issues?.length) issues.push({ card: e.card, statement: e.statement, issues: e.statement.issues });
+  }
+  const dueCards = entries.map(({ card, statement, sum }) => {
+    const dl = daysLabel(sum);
+    const noInterest = sum.noInterest ?? sum.stateBalance;
+    const pastNote = sum.dueStatus === 'pasada'
+      ? `<div class="inline-warning">${icon('info', 16)}<span>Según este estado, la fecha límite ya pasó. La app aún no sabe si lo pagaste; lo veremos al conciliar pagos en la Fase 1B.</span></div>`
+      : '';
+    return `<article class="card pay-card">
+      <div class="pay-head">
+        <div class="card-id">${bankMark(card.bank)}<div><strong>${esc(cardLabel(card))}</strong><span>Estado de crédito · corte ${fmtDate(sum.cutDate)}</span></div></div>
+        <span class="status-pill status-${dl.cls}">${esc(dl.text)}</span>
+      </div>
+      <div class="pay-main">
+        <div class="pay-date-block">
+          <span class="mini-label">Fecha límite de pago</span>
+          <div class="pay-date">${sum.dueDate ? esc(fmtDate(sum.dueDate)) : 'No encontrada'}</div>
+        </div>
+        <div class="pay-amounts">
+          <div><span class="mini-label">Para no generar intereses</span><strong>${fmtMoney(noInterest)}</strong></div>
+          <div><span class="mini-label">Pago mínimo</span><strong>${fmtMoney(sum.minimum)}</strong></div>
+        </div>
+      </div>
+      ${pastNote}
+      <div class="pay-foot">
+        <span class="pay-source">${tag('leido')} Del estado</span>
+        <a class="text-link" href="#deudas/${esc(card.id)}" data-nav="#deudas/${esc(card.id)}">Ver tarjeta y fuentes ${icon('chevronRight', 16)}</a>
+      </div>
+    </article>`;
+  }).join('');
+  const issuesBlock = issues.length ? `<section class="card review-needed">
+      <div class="review-needed-head">${icon('alert', 18)}<strong>Por revisar en tus estados</strong></div>
+      ${issues.map(({ card, statement, issues: list }) => `<div class="review-needed-row"><div><strong>${esc(cardLabel(card))}</strong> <span class="muted">corte ${fmtDate(getVal(statement, 'cutDate'))}</span></div><button type="button" class="btn btn-small btn-secondary" data-action="edit-statement" data-statement-id="${esc(statement.id)}">${icon('pencil', 15)} Corregir</button><ul class="issue-list">${list.map((it) => `<li>${esc(it.label)}: no encontrado</li>`).join('')}</ul></div>`).join('')}
+    </section>` : `<p class="fineprint fineprint-center ok-line">${icon('check', 16)} Lectura completa de los datos principales.</p>`;
+  return `<div class="page-heading">
+      <p class="eyebrow">Tu situación de deuda</p>
+      <h1 class="page-title">Tu deuda,<br><em>en claro.</em></h1>
+      <p class="page-sub">Según ${esc(sourceBits)}</p>
+    </div>
+    <section class="hero-card">
+      <div class="hero-glow" aria-hidden="true"></div>
+      <div class="hero-top"><span class="hero-label">Deuda total estimada</span><span class="hero-chip">${incomplete ? 'Estimado parcial' : 'Calculado'}</span></div>
+      <div class="hero-amount">${hasAnyDebt ? fmtMoney(knownDebt) : '—'}</div>
+      <div class="hero-breakdown">
+        <div><span>Saldo de tus estados</span><strong>${anyBalance ? fmtMoney(totalBalance) : '—'}</strong></div>
+        <div><span>Cuotas MSI por cargar</span><strong>${fmtMoney(totalFutureMsi)}</strong></div>
+      </div>
+      <p class="hero-note">${icon('info', 15)}<span>Calculado con tus estados importados. No incluye compras posteriores al corte ni bancos que aún no importas.</span></p>
+    </section>
+    <div class="stat-grid">
+      <div class="stat-card"><span class="mini-label">Intereses del periodo</span><strong>${fmtMoney(interestTotal)}</strong><span class="stat-sub">${interestValues.length ? 'Cobrados en tus estados' : 'No detectados'}</span></div>
+      <div class="stat-card"><span class="mini-label">Comisiones</span><strong>${fmtMoney(feeTotal)}</strong><span class="stat-sub">${feeValues.length ? 'Cobradas en tus estados' : 'No detectadas'}</span></div>
+      <div class="stat-card"><span class="mini-label">Pago mínimo</span><strong>${fmtMoney(minTotal)}</strong><span class="stat-sub">${minValues.length ? 'Suma de tus estados' : 'No detectado'}</span></div>
+    </div>
+    <div class="section-head"><h2 class="section-title">Próximos pagos</h2><span class="section-count">${plural(entries.length, 'tarjeta', 'tarjetas')}</span></div>
+    ${dueCards}
+    <div class="section-head"><h2 class="section-title">Meses sin intereses</h2><span class="section-count">${plans.length ? plural(plans.length, 'plan', 'planes') : 'Sin MSI'}</span></div>
+    ${renderMsiPlans(plans, { emptyText: 'No detecté cargos a meses sin intereses en tus últimos estados. Cuando importes una tarjeta con MSI, aparecerán aquí con su avance.' })}
+    <div class="section-head"><h2 class="section-title">Cargos recurrentes</h2><span class="section-count">${recurring.length ? plural(recurring.length, 'candidato', 'candidatos') : 'Ninguno'}</span></div>
+    ${renderRecurring(recurring, { emptyText: 'No detecté cargos recurrentes conocidos (Smart Fit, seguro, suscripciones) en tus estados.' })}
+    ${issuesBlock}
+    <div class="phase-footer card">
+      <div class="eyebrow">${PHASE} · siguiente paso</div>
+      <p>Ya leí tus estados de crédito. En la Fase 1B llegan los estados de débito, el presupuesto automático, la conciliación y tu plan semanal de pagos.</p>
+    </div>`;
+}
+
+function renderDeudas() {
+  const entries = latestEntries();
+  const cardsHtml = state.cards.map((card) => {
+    const st = latestStatementForCard(card.id);
+    const sum = st ? summarizeStatement(st, todayISO()) : null;
+    const dl = sum ? daysLabel(sum) : null;
+    return `<a class="card-tile" href="#deudas/${esc(card.id)}" data-nav="#deudas/${esc(card.id)}">
+      <div class="tile-top">${bankMark(card.bank)}<div class="tile-name"><strong>${esc(cardLabel(card))}</strong><span>Tarjeta de crédito · ${plural(statementsForCard(card.id).length, 'estado', 'estados')}</span></div><span class="tile-chev">${icon('chevronRight', 18)}</span></div>
+      <div class="tile-figures">
+        <div><span class="mini-label">Saldo al corte</span><strong>${sum ? fmtMoney(sum.stateBalance) : '—'}</strong></div>
+        <div><span class="mini-label">Próximo pago</span><strong>${sum?.dueDate ? fmtDate(sum.dueDate) : '—'}</strong>${dl ? `<span class="tile-due status-${dl.cls}">${esc(dl.text)}</span>` : ''}</div>
+      </div>
+    </a>`;
+  }).join('');
+  return `<div class="page-heading">
+      <p class="eyebrow">Tus tarjetas</p>
+      <h1 class="page-title">Detectadas en<br><em>tus estados.</em></h1>
+      <p class="page-sub">No tuviste que dar de alta ninguna tarjeta. Salieron de tus PDFs.</p>
+    </div>
+    <div class="cards-list">${cardsHtml}</div>
+    <button type="button" class="btn btn-soft btn-block" data-action="import-pdf">${icon('upload', 18)} Importar otro estado de cuenta</button>
+    <p class="fineprint">En esta fase leemos estados de crédito de Nu y BBVA. Los de débito y los demás bancos llegan en la Fase 1B.</p>`;
+}
+
+function renderCardDetail(card, statement) {
+  const today = todayISO();
+  const sum = summarizeStatement(statement, today);
+  const dl = daysLabel(sum);
+  const sts = statementsForCard(card.id);
+  const isLatest = sts.length && sts[0].id === statement.id;
+  const noInterest = sum.noInterest ?? sum.stateBalance;
+  const plans = sum.msi.plans.map((p) => ({ ...p, cardLabel: cardLabel(card) }));
+  const recurring = aggregateRecurring(state.statements.filter((s) => s.cardId === card.id));
+  for (const r of recurring) r.cardLabel = cardLabel(card);
+  const fields = statement.fields || {};
+  const extraKeys = fields.previousBalance ? ['previousBalance'] : [];
+  const historyRows = sts.map((st, i) => {
+    const s = summarizeStatement(st, today);
+    const active = st.id === statement.id;
+    return `<a class="history-row${active ? ' active' : ''}" href="#deudas/${esc(card.id)}/${esc(st.id)}" data-nav="#deudas/${esc(card.id)}/${esc(st.id)}" ${active ? 'aria-current="true"' : ''}>
+      <span class="history-dot">${icon(active ? 'check' : 'file', 15)}</span>
+      <span class="history-main"><strong>Corte ${fmtDate(s.cutDate)}</strong><small>${i === 0 ? 'Estado más reciente' : (getVal(st, 'periodStart') ? `Periodo ${fmtDate(getVal(st, 'periodStart'))} – ${fmtDate(getVal(st, 'periodEnd'))}` : 'Estado importado')}${st.issues?.length ? ` · ${plural(st.issues.length, 'dato por revisar', 'datos por revisar')}` : ''}</small></span>
+      <span class="history-amount">${fmtMoney(s.stateBalance)}</span>
+    </a>`;
+  }).join('');
+  const pastNote = sum.dueStatus === 'pasada' ? `<div class="inline-warning">${icon('info', 16)}<span>Según este estado, la fecha límite ya pasó. La app aún no sabe si lo pagaste; lo veremos al conciliar pagos en la Fase 1B.</span></div>` : '';
+  return `<div class="page-heading detail-heading">
+      <div class="detail-title-row">${bankMark(card.bank, 'lg')}<div><p class="eyebrow">Tarjeta de crédito</p><h1 class="page-title page-title-sm">${esc(cardLabel(card))}</h1></div></div>
+      <p class="page-sub">${isLatest ? 'Estado más reciente' : 'Estado anterior'} · corte ${fmtDate(sum.cutDate)}${getVal(statement, 'periodStart') ? ` · periodo del ${fmtDate(getVal(statement, 'periodStart'))} al ${fmtDate(getVal(statement, 'periodEnd'))}` : ''}</p>
+    </div>
+    <section class="statement-hero card">
+      <div class="statement-top"><span class="mini-label">Saldo al corte</span>${tag(getVal(statement, 'statementBalance') != null ? (fields.statementBalance?.method || 'leido') : 'falta')}</div>
+      <div class="statement-amount">${fmtMoney(sum.stateBalance)}</div>
+      <div class="statement-meta"><span>${icon('calendar', 15)} Vence ${sum.dueDate ? fmtDate(sum.dueDate) : 'sin fecha'}</span><span class="status-pill status-${dl.cls}">${esc(dl.text)}</span></div>
+      <div class="statement-pair">
+        <div><span class="mini-label">Para no generar intereses</span><strong>${fmtMoney(noInterest)}</strong></div>
+        <div><span class="mini-label">Pago mínimo</span><strong>${fmtMoney(sum.minimum)}</strong></div>
+      </div>
+      ${pastNote}
+      ${!isLatest ? `<a class="text-link text-link-inline" href="#deudas/${esc(card.id)}" data-nav="#deudas/${esc(card.id)}">${icon('arrowLeft', 15)} Ver estado más reciente</a>` : ''}
+    </section>
+    <div class="section-head"><h2 class="section-title">Datos del estado</h2><span class="section-count">${statement.status === 'completo' ? 'Lectura completa' : plural(statement.issues?.length || 0, 'dato por revisar', 'datos por revisar')}</span></div>
+    <section class="card">
+      ${renderFields(fields, { extraKeys })}
+      ${renderSources(fields)}
+    </section>
+    <div class="section-head"><h2 class="section-title">Meses sin intereses</h2><span class="section-count">${plans.length ? plural(plans.length, 'plan', 'planes') : 'Sin MSI'}</span></div>
+    ${renderMsiPlans(plans, { emptyText: 'No detecté cargos a meses sin intereses en este estado.' })}
+    <div class="section-head"><h2 class="section-title">Cargos recurrentes</h2><span class="section-count">${recurring.length ? plural(recurring.length, 'candidato', 'candidatos') : 'Ninguno'}</span></div>
+    ${renderRecurring(recurring, { emptyText: 'No detecté cargos recurrentes conocidos en esta tarjeta.' })}
+    <div class="section-head"><h2 class="section-title">Estados importados</h2><span class="section-count">${sts.length}</span></div>
+    <section class="card history-card">${historyRows}</section>
+    <div class="detail-actions">
+      <button type="button" class="btn btn-secondary" data-action="edit-statement" data-statement-id="${esc(statement.id)}">${icon('pencil', 17)} Corregir datos</button>
+      <button type="button" class="btn btn-danger-ghost" data-action="delete-statement" data-statement-id="${esc(statement.id)}">${icon('trash', 17)} Eliminar estado</button>
+    </div>
+    <p class="fineprint">El PDF original no se guarda. Solo se conservan los campos extraídos y las líneas de fuente que ves arriba.</p>`;
+}
+
+function renderMemoria() {
+  const eventsHtml = state.events.length ? state.events.map((ev) => {
+    const ic = ev.type === 'demo_load' ? 'spark' : ev.type === 'correction' ? 'pencil' : ev.type === 'delete_statement' ? 'trash' : ev.type === 'export' ? 'download' : ev.type === 'backup_restore' || ev.type === 'backup_merge' ? 'archive' : ev.type === 'import' ? 'upload' : 'clock';
+    return `<div class="event-row"><span class="event-ico">${icon(ic, 17)}</span><div class="event-main"><div class="event-summary">${esc(ev.summary)}</div><div class="event-time">${esc(fmtDateTime(ev.ts))}</div></div></div>`;
+  }).join('') : `<div class="empty-note">${icon('info', 18)}<span>Aún no hay eventos. Importa un estado o prueba con datos de ejemplo.</span></div>`;
+  const cardsHtml = state.cards.map((c) => {
+    const count = statementsForCard(c.id).length;
+    return `<div class="memory-card-row">${bankMark(c.bank)}<div><strong>${esc(cardLabel(c))}</strong><span>${plural(count, 'estado guardado', 'estados guardados')} · tipo crédito</span></div>${tag('leido')}</div>`;
+  }).join('');
+  const msiCount = state.statements.reduce((s, st) => s + (st.msi?.length || 0), 0);
+  const recCount = state.statements.reduce((s, st) => s + (st.recurringCandidates?.length || 0), 0);
+  return `<div class="page-heading">
+      <p class="eyebrow">Memoria local</p>
+      <h1 class="page-title">Lo que la app<br><em>recuerda.</em></h1>
+      <p class="page-sub">Todo lo que sabes de tus finanzas aquí viene de tus PDFs y queda en tu teléfono. Cada dato tiene fuente.</p>
+    </div>
+    <div class="memory-stats">
+      <div class="mem-stat"><strong>${state.cards.length}</strong><span>${state.cards.length === 1 ? 'tarjeta' : 'tarjetas'}</span></div>
+      <div class="mem-stat"><strong>${state.statements.length}</strong><span>${state.statements.length === 1 ? 'estado' : 'estados'}</span></div>
+      <div class="mem-stat"><strong>${msiCount}</strong><span>${msiCount === 1 ? 'plan MSI' : 'planes MSI'}</span></div>
+      <div class="mem-stat"><strong>${recCount}</strong><span>${recCount === 1 ? 'cargo candidato' : 'cargos candidatos'}</span></div>
+    </div>
+    <section class="card">
+      <div class="field-group-title">Tus tarjetas</div>
+      ${cardsHtml || `<div class="empty-note">${icon('info', 18)}<span>Sin tarjetas todavía.</span></div>`}
+    </section>
+    <div class="section-head"><h2 class="section-title">Eventos</h2><span class="section-count">${plural(state.events.length, 'evento', 'eventos')}</span></div>
+    <section class="card events-card">${eventsHtml}</section>
+    <p class="fineprint">La app no guarda el PDF original ni el texto completo: solo los campos extraídos, las líneas de fuente y este registro de lo que hiciste.</p>`;
+}
+
+function renderAjustes() {
+  const hasData = state.cards.length > 0;
+  const demoBtn = state.appMode === 'demo'
+    ? `<button type="button" class="btn btn-secondary" data-action="exit-demo">${icon('spark', 17)} Salir de los datos de ejemplo</button>`
+    : '';
+  return `<div class="page-heading">
+      <p class="eyebrow">Ajustes</p>
+      <h1 class="page-title">Tus datos,<br><em>tus reglas.</em></h1>
+    </div>
+    <section class="card settings-card">
+      <h2 class="card-title">Estados y respaldo</h2>
+      <button type="button" class="btn btn-primary btn-block" data-action="import-pdf">${icon('upload', 18)} Importar estado de cuenta (PDF)</button>
+      <button type="button" class="btn btn-secondary btn-block" data-action="export-backup" ${hasData ? '' : 'disabled'}>${icon('download', 18)} Exportar respaldo</button>
+      <button type="button" class="btn btn-secondary btn-block" data-action="import-backup">${icon('archive', 18)} Importar respaldo</button>
+      ${demoBtn}
+      <p class="fineprint fineprint-left">El respaldo es un archivo JSON con tus tarjetas, estados, MSI y eventos. No incluye PDFs originales. Puedes fusionarlo o reemplazar lo actual.</p>
+    </section>
+    <section class="card settings-card">
+      <h2 class="card-title">Privacidad y seguridad</h2>
+      <ul class="privacy-list">
+        <li>${icon('lock', 18)}<span><strong>Todo se procesa en tu teléfono.</strong> En la Fase 1A no hay servidores ni IA en la nube: tu PDF no se sube a ningún lado.</span></li>
+        <li>${icon('shield', 18)}<span><strong>Sin contraseñas bancarias.</strong> No hay conexión automática con tu banco.</span></li>
+        <li>${icon('file', 18)}<span><strong>El PDF original no se guarda.</strong> Solo los campos extraídos y sus líneas de fuente.</span></li>
+        <li>${icon('archive', 18)}<span><strong>El respaldo no incluye PDFs.</strong> Guárdalo en un lugar seguro; no va cifrado en esta versión.</span></li>
+        <li>${icon('spark', 18)}<span><strong>Sin publicidad ni venta de datos.</strong> Antes de cualquier cifrado en reposo o conexión futura (Fase 5), se avisará.</span></li>
+      </ul>
+    </section>
+    <section class="card settings-card">
+      <h2 class="card-title">Acerca de Mi Semana</h2>
+      <p>Estás en la <strong>Fase 1A</strong> (versión ${APP_VERSION}). Lee estados de crédito de Nu y BBVA y arma tu situación de deuda.</p>
+      <p class="muted">Lo siguiente: estados de débito, presupuesto automático, plan de pagos, MSI reconstruidos, contratos detectados e IA que entiende tu situación.</p>
+      <p class="fineprint fineprint-left">Para instalarla en tu teléfono: en Chrome o Edge, menú ⋮ → <em>Agregar a pantalla de inicio</em> o <em>Instalar app</em>.</p>
+      <p class="fineprint fineprint-left">Lector local: ${PARSER_VERSION} · App: ${APP_VERSION} · Sin conexión con bancos.</p>
+    </section>
+    <section class="settings-danger">
+      <button type="button" class="btn btn-danger-ghost btn-block" data-action="reset-all">${icon('trash', 17)} Borrar todos mis datos</button>
+      <p class="fineprint">Se borran tarjetas, estados, MSI y memoria de este teléfono. No se puede deshacer.</p>
+    </section>`;
+}
+
+function renderReview() {
+  const pending = state.pending;
+  if (!pending) return '';
+  const parsed = pending.parsed;
+  const bank = parsed.bank || { code: '?', name: 'Banco' };
+  const last4 = getField({ fields: parsed.fields }, 'last4');
+  const isEditing = state.reviewEdit;
+  const issues = parsed.issues || [];
+  const demoWarn = state.appMode === 'demo' ? `<div class="banner banner-warn">${icon('spark', 17)}<span>Estás en <strong>datos de ejemplo</strong>. Al guardar este estado real, se reemplazarán por tus datos.</span></div>` : '';
+  const statusBanner = issues.length
+    ? `<div class="banner banner-warn">${icon('alert', 17)}<span>Leí lo principal, pero <strong>falta${issues.length === 1 ? '' : 'n'} ${plural(issues.length, 'dato', 'datos')} por encontrar</strong>. Puedes guardar y corregir después, o corregir ahora los campos. Nada se inventó.</span></div>`
+    : `<div class="banner banner-ok">${icon('check', 17)}<span>Leí los datos principales. Revisa que todo coincida con tu estado; si algo no, puedes corregirlo.</span></div>`;
+  const errorBanner = state.reviewError ? `<div class="banner banner-error">${icon('alert', 17)}<span>${esc(state.reviewError)}</span></div>` : '';
+  const plans = msiSummary({ msi: parsed.msi || [] }).plans;
+  const recurringPending = aggregateRecurring([{ id: 'pending', bank: bank.code, last4, fields: parsed.fields, recurringCandidates: parsed.recurringCandidates || [] }]);
+  const summaryFields = renderFields(parsed.fields, { extraKeys: parsed.fields.previousBalance ? ['previousBalance'] : [] });
+  return `<div class="review-page">
+    ${topbarBack('#situacion', 'Cancelar', { action: 'cancel-review' })}
+    <main class="page">
+      <p class="eyebrow">Lectura local · ${esc(bank.name)}${last4 ? ` •••• ${esc(last4)}` : ''}</p>
+      <h1 class="page-title">Esto encontré<br><em>en tu estado.</em></h1>
+      <p class="lede">Leí el PDF en tu teléfono. Revisa los datos; si algo no coincide, corrígelo. Nada se guarda hasta que toques “Guardar estado”.</p>
+      ${demoWarn}
+      ${statusBanner}
+      ${errorBanner}
+      <div class="section-head"><h2 class="section-title">Datos detectados</h2><span class="section-count">${bank.name}</span></div>
+      <section class="card">
+        ${isEditing ? `<form id="reviewForm" novalidate>${renderEditForm(parsed.fields)}</form><p class="fineprint fineprint-left">Lo que cambies aquí quedará marcado como <strong>Corregido</strong>. Los MSI y cargos recurrentes se afinan en la Fase 1B si hiciera falta.</p>` : summaryFields}
+        ${!isEditing ? renderSources(parsed.fields) : ''}
+      </section>
+      <div class="section-head"><h2 class="section-title">Meses sin intereses</h2><span class="section-count">${plans.length ? plural(plans.length, 'plan', 'planes') : 'Sin MSI'}</span></div>
+      ${renderMsiPlans(plans, { emptyText: 'No detecté cargos a meses sin intereses en este estado.' })}
+      <div class="section-head"><h2 class="section-title">Cargos recurrentes candidatos</h2><span class="section-count">${recurringPending.length ? plural(recurringPending.length, 'candidato', 'candidatos') : 'Ninguno'}</span></div>
+      ${renderRecurring(recurringPending, { emptyText: 'No detecté cargos recurrentes conocidos en este estado.' })}
+      <div class="review-actions">
+        ${isEditing
+          ? `<button type="button" class="btn btn-primary btn-block" data-action="save-review">${icon('check', 19)} Guardar con correcciones</button>
+             <button type="button" class="btn btn-secondary btn-block" data-action="toggle-review-edit">Cancelar correcciones</button>`
+          : `<button type="button" class="btn btn-primary btn-block" data-action="save-review">${icon('check', 19)} Guardar estado</button>
+             <button type="button" class="btn btn-secondary btn-block" data-action="toggle-review-edit">${icon('pencil', 17)} Corregir datos</button>`}
+        <button type="button" class="btn btn-ghost btn-block" data-action="cancel-review">Descartar</button>
+      </div>
+      <p class="fineprint">Si descartas, no se guarda nada. El PDF original no se queda en la app.</p>
+    </main>
+  </div>`;
+}
+
+function renderAppView() {
+  const tab = state.route.tab;
+  let content = '';
+  let activeTab = tab;
+  let header = topbarMain();
+  if (tab === 'situacion') content = renderHome();
+  else if (tab === 'deudas') {
+    const card = state.route.cardId ? state.cards.find((c) => c.id === state.route.cardId) : null;
+    if (card) {
+      const sts = statementsForCard(card.id);
+      const st = state.route.statementId ? sts.find((s) => s.id === state.route.statementId) : sts[0];
+      if (st) {
+        content = renderCardDetail(card, st);
+        header = topbarBack('#deudas', 'Tus tarjetas');
+      } else content = renderDeudas();
+    } else content = renderDeudas();
+  } else if (tab === 'memoria') content = renderMemoria();
+  else if (tab === 'ajustes') content = renderAjustes();
+  else content = renderHome();
+  return `${demoBanner()}${header}<main class="page">${content}</main>${bottomNav(activeTab)}`;
+}
+
+function render({ keepScroll = false } = {}) {
+  const root = document.getElementById('app');
+  if (!root) return;
+  const y = window.scrollY;
+  let html = '';
+  if (state.route.tab === 'revisar' && state.pending) {
+    html = renderReview();
+  } else if (state.route.tab === 'revisar' && !state.pending) {
+    state.route = { tab: 'situacion' };
+    html = state.appMode === 'empty' && state.cards.length === 0 ? renderEmpty() : renderAppView();
+  } else if (state.appMode === 'empty' && state.cards.length === 0) {
+    html = renderEmpty();
+  } else {
+    html = renderAppView();
+  }
+  root.innerHTML = html;
+  if (keepScroll) window.scrollTo(0, y);
+  else window.scrollTo(0, 0);
+}
+
+// ---------- Rutas ----------
+function parseHash() {
+  const raw = (location.hash || '#situacion').replace(/^#\/?/, '');
+  const parts = raw.split('/').filter(Boolean).map((p) => { try { return decodeURIComponent(p); } catch { return p; } });
+  const tab = ['situacion', 'deudas', 'memoria', 'ajustes', 'revisar'].includes(parts[0]) ? parts[0] : 'situacion';
+  if (tab === 'deudas' && parts[1]) return { tab, cardId: parts[1], statementId: parts[2] || null };
+  if (tab === 'revisar') return { tab: 'revisar' };
+  return { tab };
+}
+function go(hash) {
+  if (location.hash === hash) { state.route = parseHash(); render(); }
+  else location.hash = hash;
+}
+
+// ---------- Importar PDF ----------
+async function sha256Hex(buffer) {
+  try {
+    const digest = await crypto.subtle.digest('SHA-256', buffer);
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  } catch { return null; }
+}
+function guardPdfFile(file) {
+  if (!file) return 'No se eligió ningún archivo.';
+  const nameOk = /\.pdf$/i.test(file.name || '');
+  if (!nameOk && file.type !== 'application/pdf') return 'Ese archivo no parece un PDF. En la Fase 1A solo leemos estados de cuenta en PDF.';
+  if (file.size > MAX_PDF_BYTES) return 'El PDF pesa más de 25 MB. Prueba con el estado de cuenta de un solo mes.';
+  return null;
+}
+async function onPdfSelected(file) {
+  if (!file) return;
+  const err = guardPdfFile(file);
+  if (err) { await alertModal({ title: 'No se pudo importar', message: esc(err) }); return; }
+  state.returnHash = location.hash && location.hash !== '#revisar' ? location.hash : '#situacion';
+  const buffer = await file.arrayBuffer();
+  const hash = await sha256Hex(buffer);
+  if (hash && state.appMode === 'real') {
+    const dup = state.statements.find((s) => s.source?.hash === hash);
+    if (dup) {
+      const card = state.cards.find((c) => c.id === dup.cardId);
+      const choice = await infoModal({
+        title: 'Este estado ya está importado',
+        body: `<p>Ya tienes en la app este mismo PDF: <strong>${esc(card ? cardLabel(card) : bankName(dup.bank))}</strong>, corte ${fmtDate(getVal(dup, 'cutDate'))}.</p><p class="muted">No lo dupliqué. Puedes verlo o importar otro distinto.</p>`,
+        actions: [{ label: 'Ver estado', value: 'view', style: 'primary' }, { label: 'Cerrar', value: 'close', style: 'secondary' }],
+      });
+      if (choice === 'view') go(`#deudas/${dup.cardId}/${dup.id}`);
+      return;
+    }
+  }
+  let password;
+  let extraction = null;
+  let parseError = null;
+  while (true) {
+    showBusy('Leyendo tu estado', 'El PDF se procesa en tu teléfono; no se sube a internet.');
+    try {
+      extraction = await extractPdfText(buffer, { password });
+      break;
+    } catch (e) {
+      hideBusy();
+      if (isPasswordError(e)) {
+        const pwd = await passwordModal({ retry: password !== undefined });
+        if (pwd == null) return;
+        password = pwd;
+        continue;
+      }
+      console.error('PDF read error', e);
+      parseError = 'No pude abrir este PDF. Puede estar dañado o no ser un estado de cuenta legible.';
+      break;
+    }
+  }
+  if (parseError) { await alertModal({ title: 'No pude leer el PDF', message: esc(parseError) }); return; }
+  const parsed = parseStatementText(extraction.text, { referenceYear: new Date().getFullYear() });
+  hideBusy();
+  if (!parsed.ok) {
+    const title = parsed.error?.code === 'unsupported_bank' ? 'Ese banco todavía no llega' : 'No pude leer este estado';
+    await alertModal({ title, message: esc(parsed.error?.message || 'No pude interpretar este estado de cuenta.') });
+    return;
+  }
+  state.pending = { parsed, pdfHash: hash, pages: extraction.pages };
+  state.reviewEdit = false;
+  state.reviewError = '';
+  state.route = { tab: 'revisar' };
+  if (location.hash === '#revisar') render(); else location.hash = '#revisar';
+}
+function cancelReview() {
+  const pending = state.pending;
+  state.pending = null;
+  state.reviewEdit = false;
+  state.reviewError = '';
+  go(state.returnHash || '#situacion');
+  if (pending) showToast('Estado descartado. No se guardó nada.');
+}
+function setReviewEdit(on) {
+  state.reviewEdit = on;
+  state.reviewError = '';
+  render({ keepScroll: true });
+}
+async function saveReview() {
+  const pending = state.pending;
+  if (!pending) return;
+  let parsed = pending.parsed;
+  let corrections = [];
+  if (state.reviewEdit) {
+    const form = document.getElementById('reviewForm');
+    if (!form) return;
+    const res = buildFieldsFromForm(form, parsed.fields);
+    if (!res.ok) { state.reviewError = res.error; render({ keepScroll: true }); return; }
+    corrections = res.corrections;
+    const st = statusFromFields(res.fields);
+    parsed = { ...parsed, fields: res.fields, issues: st.issues, status: st.status };
+  }
+  try {
+    showBusy('Guardando tu estado', 'Calculando tu situación de deuda en el teléfono.');
+    const result = await persistParsed({ parsed, pdfHash: pending.pdfHash, isDemo: false, corrections });
+    hideBusy();
+    state.pending = null;
+    state.reviewEdit = false;
+    state.reviewError = '';
+    await loadData();
+    if (location.hash === '#situacion') render(); else location.hash = '#situacion';
+    showToast('Estado guardado. Tu situación se actualizó.');
+  } catch (e) {
+    hideBusy();
+    console.error('Save error', e);
+    await alertModal({ title: 'No se pudo guardar', message: esc(e?.message || 'Inténtalo de nuevo.') });
+  }
+}
+
+// ---------- Persistencia de un estado ----------
+async function persistParsed({ parsed, pdfHash = null, isDemo = false, corrections = [] }) {
+  const today = new Date().toISOString();
+  const bank = parsed.bank || { code: 'unknown', name: 'Banco' };
+  const last4 = getField({ fields: parsed.fields }, 'last4');
+  if (!isDemo && state.appMode === 'demo') {
+    await clearAll();
+    state.cards = []; state.statements = []; state.events = []; state.appMode = 'empty';
+  }
+  if (isDemo) {
+    await clearAll();
+    state.cards = []; state.statements = []; state.events = []; state.appMode = 'empty';
+  }
+  let card = state.cards.find((c) => c.bank === bank.code && (c.last4 || null) === (last4 || null));
+  if (!card) {
+    const baseId = `card-${bank.code}-${last4 || 'sin-terminacion'}`;
+    card = {
+      id: state.cards.some((c) => c.id === baseId) ? `card-${uid('x')}` : baseId,
+      bank: bank.code, bankName: bank.name, last4: last4 || null, kind: 'credit',
+      createdAt: today, updatedAt: today, source: isDemo ? 'demo' : 'pdf',
+    };
+    await dbPut('cards', card);
+    state.cards.push(card);
+  } else {
+    card.updatedAt = today;
+    await dbPut('cards', card);
+  }
+  const st = {
+    id: uid('st'), cardId: card.id, bank: bank.code, bankName: bank.name, last4: last4 || null,
+    fields: parsed.fields || {}, msi: parsed.msi || [], msiSectionFound: !!parsed.msiSectionFound,
+    recurringCandidates: parsed.recurringCandidates || [], issues: parsed.issues || [],
+    status: parsed.status || 'parcial', parserVersion: parsed.parserVersion || PARSER_VERSION,
+    source: { kind: isDemo ? 'demo' : 'pdf', hash: pdfHash || null },
+    corrections: corrections.map((c) => ({ field: c.field, label: c.label })),
+    createdAt: today, updatedAt: today,
+  };
+  await dbPut('statements', st);
+  state.statements.push(st);
+  if (isDemo) {
+    await setMeta('appMode', 'demo');
+    state.appMode = 'demo';
+    await addEvent('demo_load', 'Cargaste datos de ejemplo (no son tus finanzas reales)', { statementId: st.id, cardId: card.id });
+  } else {
+    await setMeta('appMode', 'real');
+    state.appMode = 'real';
+    const cut = getVal(st, 'cutDate');
+    await addEvent('import', `Importaste un estado de ${bank.name}${last4 ? ` ••••${last4}` : ''}${cut ? ` · corte ${fmtDate(cut)}` : ''}`, { statementId: st.id, cardId: card.id, bank: bank.code, last4, pdfHash: pdfHash || null });
+    if (corrections.length) {
+      await addEvent('correction', `Corregiste ${plural(corrections.length, 'dato', 'datos')} antes de guardar`, { statementId: st.id, fields: corrections.map((c) => c.label) });
+    }
+  }
+  return { cardId: card.id, statementId: st.id };
+}
+
+// ---------- Demo / respaldo / borrado ----------
+async function loadDemo() {
+  if (state.appMode === 'real' && state.cards.length) {
+    await alertModal({ title: 'Ya tienes datos reales', message: 'Para probar con datos de ejemplo, primero borra tus datos actuales desde Ajustes. Así no se mezclan.' });
+    return;
+  }
+  try {
+    showBusy('Preparando el ejemplo', 'Son datos ficticios para que conozcas la app.');
+    const today = new Date();
+    const text = buildDemoText(today);
+    const parsed = parseStatementText(text, { referenceYear: today.getFullYear() });
+    if (!parsed.ok) throw new Error(parsed.error?.message || 'No se pudo preparar el ejemplo.');
+    await persistParsed({ parsed, isDemo: true, pdfHash: null });
+    hideBusy();
+    await loadData();
+    if (location.hash === '#situacion') render(); else location.hash = '#situacion';
+    showToast('Datos de ejemplo cargados. No son tus finanzas reales.');
+  } catch (e) {
+    hideBusy();
+    console.error('Demo error', e);
+    await alertModal({ title: 'No se pudo cargar el ejemplo', message: esc(e?.message || 'Inténtalo de nuevo.') });
+  }
+}
+async function exitDemo() {
+  const ok = await confirmModal({ title: 'Salir de los datos de ejemplo', body: '<p>Se borrarán los datos ficticios y volverás a la pantalla inicial.</p>', confirmLabel: 'Salir del ejemplo', danger: true });
+  if (!ok) return;
+  await clearAll();
+  state.pending = null;
+  state.appMode = 'empty';
+  await loadData();
+  go('#situacion');
+  showToast('Datos de ejemplo eliminados.');
+}
+async function resetAll() {
+  const ok = await confirmModal({ title: '¿Borrar todos mis datos?', body: '<p>Se borrarán tus tarjetas, estados, MSI, cargos recurrentes y la memoria de este teléfono. <strong>No se puede deshacer.</strong></p><p class="muted">Si quieres conservar una copia, exporta un respaldo antes.</p>', confirmLabel: 'Sí, borrar todo', danger: true });
+  if (!ok) return;
+  await clearAll();
+  state.pending = null;
+  state.reviewEdit = false;
+  state.appMode = 'empty';
+  await loadData();
+  go('#situacion');
+  showToast('Tus datos fueron borrados.');
+}
+async function exportBackup() {
+  if (!state.cards.length) { showToast('No hay datos para exportar.'); return; }
+  try {
+    await addEvent('export', 'Exportaste un respaldo de tus datos', {});
+    const backup = {
+      app: 'mi-semana', backupVersion: 1, exportedAt: new Date().toISOString(),
+      appMode: state.appMode === 'demo' ? 'demo' : 'real',
+      cards: state.cards, statements: state.statements, events: state.events,
+    };
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = `mi-semana-respaldo-${todayISO()}.json`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    showToast('Respaldo exportado. Guárdalo en un lugar seguro.');
+  } catch (e) {
+    console.error('Export error', e);
+    await alertModal({ title: 'No se pudo exportar', message: 'Inténtalo de nuevo desde el navegador.' });
+  }
+}
+function normalizeBackup(backup) {
+  if (!backup || typeof backup !== 'object') return { ok: false, error: 'El archivo no es un respaldo válido.' };
+  if (backup.app !== 'mi-semana' || backup.backupVersion !== 1) return { ok: false, error: 'Este archivo no parece un respaldo de Mi Semana (versión 1).' };
+  if (!Array.isArray(backup.cards) || !Array.isArray(backup.statements) || !Array.isArray(backup.events)) return { ok: false, error: 'El respaldo está incompleto o dañado.' };
+  const cards = backup.cards.filter((c) => c && typeof c === 'object' && c.id && c.bank).map((c) => ({ ...c, bank: String(c.bank), last4: c.last4 ? String(c.last4).slice(0, 4) : null, bankName: c.bankName || bankName(c.bank) }));
+  const validCardIds = new Set(cards.map((c) => c.id));
+  const statements = backup.statements.filter((s) => s && typeof s === 'object' && s.id && validCardIds.has(s.cardId) && s.fields && typeof s.fields === 'object');
+  const events = backup.events.filter((e) => e && typeof e === 'object' && e.id && e.summary);
+  const appMode = backup.appMode === 'demo' ? 'demo' : (cards.length ? 'real' : 'empty');
+  return { ok: true, data: { appMode, cards, statements, events } };
+}
+async function onBackupSelected(file) {
+  if (!file) return;
+  if (file.size > 10 * 1024 * 1024) { await alertModal({ title: 'Respaldo demasiado grande', message: 'El archivo supera 10 MB; revisa que sea un respaldo de Mi Semana.' }); return; }
+  let backup;
+  try {
+    backup = JSON.parse(await file.text());
+  } catch {
+    await alertModal({ title: 'Respaldo inválido', message: 'El archivo no es un JSON legible.' });
+    return;
+  }
+  const norm = normalizeBackup(backup);
+  if (!norm.ok) { await alertModal({ title: 'Respaldo inválido', message: esc(norm.error) }); return; }
+  const d = norm.data;
+  const currentReal = state.appMode === 'real' && state.cards.length > 0;
+  const canMerge = currentReal && d.appMode === 'real' && d.statements.length > 0;
+  const body = `<p>El respaldo tiene:</p><ul class="modal-list"><li>${plural(d.cards.length, 'tarjeta', 'tarjetas')}</li><li>${plural(d.statements.length, 'estado', 'estados')}</li><li>${plural(d.events.length, 'evento', 'eventos')}</li></ul><p class="muted">${d.appMode === 'demo' ? 'Es un respaldo de datos de ejemplo.' : d.exportedAt ? `Exportado el ${esc(fmtDateTime(d.exportedAt))}.` : ''}${canMerge ? '' : ' La fusión solo está disponible cuando ambos lados tienen datos reales; si no, reemplaza lo actual.'}</p>`;
+  const choice = await infoModal({
+    title: 'Importar respaldo',
+    body,
+    actions: [
+      ...(canMerge ? [{ label: 'Fusionar con lo actual', value: 'merge', style: 'primary' }] : [{ label: 'Reemplazar mis datos', value: 'replace', style: 'primary' }]),
+      ...(canMerge ? [{ label: 'Reemplazar mis datos', value: 'replace', style: 'secondary' }] : []),
+      { label: 'Cancelar', value: 'cancel', style: 'secondary' },
+    ],
+  });
+  if (!choice || choice === 'cancel') return;
+  try {
+    if (choice === 'merge') {
+      showBusy('Fusionando respaldo', 'Combinando lo que ya tienes con el respaldo…');
+      const result = await mergeBackup(d);
+      await addEvent('backup_merge', `Fusionaste un respaldo (${result.addedStatements} estados nuevos, ${result.addedCards} tarjetas nuevas)`, result);
+      hideBusy();
+      await loadData();
+      go('#situacion');
+      showToast('Respaldo fusionado sin duplicar lo que ya tenías.');
+    } else {
+      showBusy('Restaurando respaldo', 'Reemplazando tus datos actuales…');
+      await replaceAll({ appMode: d.appMode, cards: d.cards, statements: d.statements, events: d.events });
+      if (d.appMode !== 'empty') await addEvent('backup_restore', 'Restauraste un respaldo (reemplazando lo anterior)', { cards: d.cards.length, statements: d.statements.length });
+      hideBusy();
+      await loadData();
+      go(d.appMode === 'empty' ? '#situacion' : '#situacion');
+      showToast(d.appMode === 'demo' ? 'Respaldo de ejemplo restaurado.' : 'Respaldo restaurado.');
+    }
+  } catch (e) {
+    hideBusy();
+    console.error('Backup restore error', e);
+    await alertModal({ title: 'No se pudo importar el respaldo', message: esc(e?.message || 'Inténtalo de nuevo.') });
+  }
+}
+
+// ---------- Editar / eliminar estado ----------
+async function editStatement(statementId) {
+  const st = state.statements.find((s) => s.id === statementId);
+  if (!st) return;
+  const card = state.cards.find((c) => c.id === st.cardId);
+  let errorBox = null;
+  const result = await formModal({
+    title: 'Corregir datos del estado',
+    intro: 'Cambia solo lo que haga falta. Los campos que modifiques quedarán marcados como <strong>Corregido</strong>.',
+    fieldsHtml: renderEditForm(st.fields || {}),
+    confirmLabel: 'Guardar correcciones',
+    validate: (form) => {
+      const res = buildFieldsFromForm(form, st.fields || {});
+      if (!res.ok) return res;
+      const newLast4 = valueOf(res.fields.last4) || null;
+      if (card && newLast4 !== (card.last4 || null)) {
+        const clash = state.cards.find((c) => c.id !== card.id && c.bank === card.bank && (c.last4 || null) === newLast4);
+        if (clash) return { ok: false, error: `Ya tienes otra tarjeta ${cardLabel(clash)}. No puedo fusionar tarjetas automáticamente; usa una terminación distinta.` };
+      }
+      return { ok: true, value: res };
+    },
+  });
+  if (!result) return;
+  try {
+    const changed = result.corrections || [];
+    const newFields = result.fields;
+    const stt = statusFromFields(newFields);
+    const updated = { ...st, fields: newFields, issues: stt.issues, status: stt.status, updatedAt: new Date().toISOString(), corrections: [...(st.corrections || []), ...changed.map((c) => ({ field: c.field, label: c.label }))] };
+    await dbPut('statements', updated);
+    const idx = state.statements.findIndex((s) => s.id === st.id);
+    if (idx >= 0) state.statements[idx] = updated;
+    const newLast4 = valueOf(newFields.last4) || null;
+    if (card && newLast4 !== (card.last4 || null)) {
+      card.last4 = newLast4; card.updatedAt = new Date().toISOString();
+      await dbPut('cards', card);
+    }
+    if (changed.length) await addEvent('correction', `Corregiste ${plural(changed.length, 'dato', 'datos')} en un estado de ${bankName(st.bank, st.bankName)}${newLast4 ? ` ••••${newLast4}` : ''}`, { statementId: st.id, fields: changed.map((c) => c.label) });
+    render({ keepScroll: true });
+    showToast(changed.length ? 'Correcciones guardadas.' : 'Sin cambios que guardar.');
+  } catch (e) {
+    console.error('Edit error', e);
+    await alertModal({ title: 'No se pudo guardar', message: 'Inténtalo de nuevo.' });
+  }
+}
+async function deleteStatement(statementId) {
+  const st = state.statements.find((s) => s.id === statementId);
+  if (!st) return;
+  const card = state.cards.find((c) => c.id === st.cardId);
+  const remaining = state.statements.filter((s) => s.cardId === st.cardId && s.id !== st.id);
+  const ok = await confirmModal({
+    title: '¿Eliminar este estado?',
+    body: `<p>Se borrará el estado de <strong>${esc(card ? cardLabel(card) : bankName(st.bank))}</strong> con corte ${fmtDate(getVal(st, 'cutDate'))}${remaining.length === 0 ? ' y su tarjeta' : ''}.</p><p class="muted">Los eventos de la memoria se conservan. Esta acción no se puede deshacer.</p>`,
+    confirmLabel: 'Sí, eliminar', danger: true,
+  });
+  if (!ok) return;
+  try {
+    await dbDelete('statements', st.id);
+    state.statements = state.statements.filter((s) => s.id !== st.id);
+    if (card && remaining.length === 0) {
+      await dbDelete('cards', card.id);
+      state.cards = state.cards.filter((c) => c.id !== card.id);
+    }
+    if (state.cards.length === 0) {
+      // Sin tarjetas no hay situación que mostrar: volvemos a la pantalla inicial
+      // y limpiamos la memoria para no dejar eventos huérfanos.
+      await clearAll();
+      state.cards = []; state.statements = []; state.events = []; state.appMode = 'empty';
+      go('#situacion');
+      showToast('Estado eliminado. No quedan más datos.');
+      return;
+    }
+    await addEvent('delete_statement', `Eliminaste un estado de ${bankName(st.bank, st.bankName)}${st.last4 ? ` ••••${st.last4}` : ''} con corte ${fmtDate(getVal(st, 'cutDate'))}`, { statementId: st.id, cardId: st.cardId });
+    if (card && remaining.length > 0) go(`#deudas/${card.id}`);
+    else go('#deudas');
+    showToast('Estado eliminado.');
+  } catch (e) {
+    console.error('Delete error', e);
+    await alertModal({ title: 'No se pudo eliminar', message: 'Inténtalo de nuevo.' });
+  }
+}
+
+// ---------- Acciones globales ----------
+async function handleAction(action, el) {
+  switch (action) {
+    case 'import-pdf': document.getElementById('pdfInput')?.click(); break;
+    case 'load-demo': await loadDemo(); break;
+    case 'exit-demo': await exitDemo(); break;
+    case 'reset-all': await resetAll(); break;
+    case 'export-backup': await exportBackup(); break;
+    case 'import-backup': document.getElementById('backupInput')?.click(); break;
+    case 'cancel-review': cancelReview(); break;
+    case 'toggle-review-edit': setReviewEdit(!state.reviewEdit); break;
+    case 'save-review': await saveReview(); break;
+    case 'edit-statement': await editStatement(el.getAttribute('data-statement-id')); break;
+    case 'delete-statement': await deleteStatement(el.getAttribute('data-statement-id')); break;
+    default: break;
+  }
+}
+function bindGlobalEvents() {
+  document.addEventListener('click', async (e) => {
+    if (e.target.closest('#modal')) return;
+    const nav = e.target.closest('[data-nav]');
+    if (nav) {
+      e.preventDefault();
+      const hash = nav.getAttribute('data-nav');
+      go(hash);
+      return;
+    }
+    const actionEl = e.target.closest('[data-action]');
+    if (actionEl) {
+      e.preventDefault();
+      if (actionEl.disabled) return;
+      try { await handleAction(actionEl.getAttribute('data-action'), actionEl); }
+      catch (err) { console.error('Action error', err); await alertModal({ title: 'Algo salió mal', message: esc(err?.message || 'Inténtalo de nuevo.') }); }
+    }
+  });
+  const pdfInput = document.getElementById('pdfInput');
+  if (pdfInput) pdfInput.addEventListener('change', async () => {
+    const file = pdfInput.files && pdfInput.files[0];
+    pdfInput.value = '';
+    if (file) { try { await onPdfSelected(file); } catch (err) { hideBusy(); console.error('Import error', err); await alertModal({ title: 'No se pudo importar', message: esc(err?.message || 'Inténtalo de nuevo.') }); } }
+  });
+  const backupInput = document.getElementById('backupInput');
+  if (backupInput) backupInput.addEventListener('change', async () => {
+    const file = backupInput.files && backupInput.files[0];
+    backupInput.value = '';
+    if (file) { try { await onBackupSelected(file); } catch (err) { hideBusy(); console.error('Backup input error', err); await alertModal({ title: 'No se pudo importar el respaldo', message: esc(err?.message || 'Inténtalo de nuevo.') }); } }
+  });
+  window.addEventListener('hashchange', () => {
+    const r = parseHash();
+    if (r.tab === 'revisar' && !state.pending) { state.route = { tab: 'situacion' }; location.replace('#situacion'); return; }
+    state.route = r;
+    render();
+  });
+  window.addEventListener('online', () => {});
+}
+
+// ---------- Arranque ----------
+async function registerSW() {
+  if (!('serviceWorker' in navigator)) return;
+  if (!/^https?:$/.test(location.protocol)) return;
+  try {
+    await navigator.serviceWorker.register('./sw.js', { scope: './' });
+  } catch (e) {
+    console.warn('Service worker no registrado:', e?.message || e);
+  }
+}
+async function init() {
+  bindGlobalEvents();
+  try {
+    await loadData();
+  } catch (e) {
+    console.error('Init error', e);
+    const root = document.getElementById('app');
+    if (root) root.innerHTML = `<div class="fatal"><h1>No pude abrir tus datos</h1><p>${esc(e?.message || 'Revisa que el navegador permita almacenamiento local.')}</p><button class="btn btn-primary" onclick="location.reload()">Reintentar</button></div>`;
+    return;
+  }
+  state.route = parseHash();
+  if (state.route.tab === 'revisar' && !state.pending) state.route = { tab: 'situacion' };
+  render();
+  registerSW();
+}
+
+init();
