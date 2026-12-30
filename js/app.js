@@ -6,16 +6,16 @@ import {
   parseStatementText, summarizeStatement, aggregateRecurring, computeIssues,
   getField, formatSpanishDate, msiSummary, parseAmount, parseDate,
   PARSER_VERSION, buildPaymentPlan, detectStatementKind, parseDebitStatementText,
-  analyzeDebitActivity, DEBIT_CATEGORY_LABELS,
+  analyzeDebitActivity, DEBIT_CATEGORY_LABELS, buildWeeklyBudget,
 } from './parser.js';
 import { buildDemoText, localISO } from './demo.js';
 import {
-  loadAll, dbPut, dbDelete, setMeta, replaceAll, clearAll, mergeBackup,
+  loadAll, dbPut, dbDelete, setMeta, getMeta, replaceAll, clearAll, mergeBackup,
 } from './db.js';
 import { extractPdfText, isPasswordError } from './pdf-text.js';
 
 const PHASE = 'Fase 1B';
-const APP_VERSION = '0.4.0';
+const APP_VERSION = '0.5.0';
 const MONTHS_SHORT = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 
@@ -105,6 +105,10 @@ function fmtMoney(n) {
     return new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n).replace(/\u00a0/g, ' ');
   } catch { return `$${n.toFixed(2)}`; }
 }
+function fmtSigned(n) {
+  if (n == null || typeof n !== 'number' || !Number.isFinite(n)) return '—';
+  return `${n < 0 ? '−' : ''}${fmtMoney(Math.abs(n))}`;
+}
 function parseISODate(iso) {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''));
   if (!m) return null;
@@ -191,6 +195,7 @@ const state = {
   reviewEdit: false,
   reviewError: '',
   planGoal: 'current',
+  savingsRate: 0,
   returnHash: '#situacion',
   toastTimer: null,
 };
@@ -357,6 +362,8 @@ async function loadData() {
   state.accounts = data.accounts || [];
   state.transactions = data.transactions || [];
   state.events = data.events || [];
+  const savedRate = Number(await getMeta('savingsRate', 0));
+  state.savingsRate = [0, 10, 20, 30].includes(savedRate) ? savedRate : 0;
 }
 async function addEvent(type, summary, detail = {}) {
   const ev = { id: uid('ev'), ts: new Date().toISOString(), type, summary, detail };
@@ -693,8 +700,8 @@ function renderEmpty() {
       </ul>
       <section class="phase-note card">
         <div class="eyebrow">${PHASE} · lo que ya hace</div>
-        <p>Lee estados de crédito de <strong>Nu y BBVA</strong> y de débito de <strong>BBVA, Banamex y Nu</strong>. Arma tu situación de deuda, tu plan semanal de pagos y tu caja: ingreso detectado, gastos, pagos a tarjetas y movimientos.</p>
-        <p class="muted">Lo siguiente: presupuesto semanal automático, contratos y conciliación fina.</p>
+        <p>Lee estados de crédito de <strong>Nu y BBVA</strong> y de débito de <strong>BBVA, Banamex y Nu</strong>. Arma tu situación de deuda, tu plan semanal de pagos, tu caja y tu presupuesto semanal: ingreso detectado, gastos, compromisos y movimientos.</p>
+        <p class="muted">Lo siguiente: confirmación de contratos, conciliación fina de pagos y más formatos de banco.</p>
       </section>
       <p class="fineprint">¿Cómo consigo mi estado? En la app de tu banco: <em>Estado de cuenta → Descargar PDF</em>. Guárdalo y compártelo aquí. Si está protegido, te pediremos su contraseña solo para abrirlo.</p>
     </main>
@@ -792,6 +799,24 @@ function renderHome() {
       ${planNo.weeks ? `<div class="plan-teaser-goal"><div class="plan-teaser-row"><span>Sin intereses</span><strong>${fmtMoney(planNo.schedule[0].amount)} esta semana</strong></div><p class="plan-teaser-sub">${fmtMoney(planNo.total)} en ${plural(planNo.weeks, 'pago', 'pagos')} · cubre compras regulares y MSI</p></div>` : ''}
     </section>`;
   }
+  let budgetTeaser = '';
+  if (state.accounts.length) {
+    const cfHome = analyzeDebitActivity(state.transactions || [], state.accounts || [], { todayISO: todayISO() });
+    const goalHome = state.planGoal === 'noInterest' ? 'noInterest' : 'current';
+    const budgetHome = buildWeeklyBudget({ plan, cashflow: cfHome, savingsRate: state.savingsRate, goal: goalHome, todayISO: todayISO() });
+    if (budgetHome.hasIncome && budgetHome.weeks.length) {
+      const w = budgetHome.weeks[0];
+      const w2 = budgetHome.weeks[1];
+      const goalTxt = goalHome === 'noInterest' ? 'Sin intereses' : 'Al corriente';
+      budgetTeaser = `<section class="card plan-teaser budget-teaser">
+        <div class="plan-teaser-head"><h3>Tu presupuesto semanal</h3><a class="text-link" href="#caja" data-nav="#caja">Ver presupuesto ${icon('chevronRight', 16)}</a></div>
+        <div class="budget-teaser-row"><span>Esta semana te queda</span><strong class="${w.available < 0 ? 'is-negative' : ''}">${fmtSigned(w.available)}</strong></div>
+        <p class="plan-teaser-sub">Ingreso ${fmtMoney(w.income)} − plan ${fmtMoney(w.cardPayment)} − compromisos ${fmtMoney(w.commitments)} − gastos ${fmtMoney(w.variableSpending)}${w.savings > 0 ? ` − ahorro ${fmtMoney(w.savings)}` : ''}</p>
+        <div class="budget-teaser-row budget-teaser-next"><span>La próxima semana</span><strong class="${w2.available < 0 ? 'is-negative' : ''}">${fmtSigned(w2.available)}</strong></div>
+        <p class="plan-teaser-sub">Meta ${goalTxt}${budgetHome.savingsRate > 0 ? ` · ahorro ${budgetHome.savingsRate}%` : ''} · es una estimación</p>
+      </section>`;
+    }
+  }
   const issuesBlock = issues.length ? `<section class="card review-needed">
       <div class="review-needed-head">${icon('alert', 18)}<strong>Por revisar en tus estados</strong></div>
       ${issues.map(({ card, statement, issues: list }) => `<div class="review-needed-row"><div><strong>${esc(cardLabel(card))}</strong> <span class="muted">corte ${fmtDate(getVal(statement, 'cutDate'))}</span></div><button type="button" class="btn btn-small btn-secondary" data-action="edit-statement" data-statement-id="${esc(statement.id)}">${icon('pencil', 15)} Corregir</button><ul class="issue-list">${list.map((it) => `<li>${esc(it.label)}: no encontrado</li>`).join('')}</ul></div>`).join('')}
@@ -818,6 +843,7 @@ function renderHome() {
     </div>
     ${insights.length ? `<div class="section-head"><h2 class="section-title">Lo que debes saber</h2><span class="section-count">De tu estado</span></div>${insights.join('')}` : ''}
     ${planTeaser}
+    ${budgetTeaser}
     <div class="section-head"><h2 class="section-title">Próximos pagos</h2><span class="section-count">${plural(entries.length, 'tarjeta', 'tarjetas')}</span></div>
     ${dueCards}
     <div class="section-head"><h2 class="section-title">Meses sin intereses</h2><span class="section-count">${plans.length ? plural(plans.length, 'plan', 'planes') : 'Sin MSI'}</span></div>
@@ -827,13 +853,131 @@ function renderHome() {
     ${issuesBlock}
     <div class="phase-footer card">
       <div class="eyebrow">${PHASE} · siguiente paso</div>
-      <p>Ya tienes tu plan de pagos semanal y tu caja con ingreso detectado, gastos y movimientos. En lo que sigue de la Fase 1B llegan el presupuesto semanal automático, los contratos y la conciliación fina.</p>
+      <p>Ya tienes plan, caja y presupuesto semanal. En lo que sigue de la Fase 1B llegan la confirmación de contratos, la conciliación fina de pagos y más formatos de banco.</p>
     </div>`;
+}
+
+const SAVINGS_OPTIONS = [
+  [0, 'Sin apartar 0%', 'No aparto nada'],
+  [10, 'Básico 10%', ''],
+  [20, 'Intermedio 20%', ''],
+  [30, 'Fuerte 30%', ''],
+];
+
+function renderWeeklyBudgetCard(budget) {
+  if (!budget.hasIncome || !budget.weeks.length) {
+    const detected = budget.commitments.count
+      ? ` Sí detecté ${plural(budget.commitments.count, 'compromiso fijo', 'compromisos fijos')} con débito (${fmtMoney(budget.commitments.total)}); aparecerán en el presupuesto en cuanto haya un ingreso recurrente.`
+      : '';
+    return `<div class="section-head"><h2 class="section-title">Tu presupuesto semanal</h2><span class="section-count">Sin ingreso detectado</span></div>
+    <section class="card budget-card">
+      <div class="empty-note">${icon('info', 18)}<span>No detecté un ingreso recurrente (varias semanas con depósitos similares), así que <strong>no invento un presupuesto</strong>. Importa más estados de débito o uno de un periodo distinto para ver cuánto te queda cada semana.${detected}</span></div>
+      <p class="budget-note">${icon('info', 15)}<span>El presupuesto se calcula como ingreso semanal − ahorro − plan de tarjetas − compromisos con débito − gastos variables.</span></p>
+    </section>`;
+  }
+  const first = budget.weeks[0];
+  const second = budget.weeks[1];
+  const planName = budget.goal === 'noInterest' ? 'Sin intereses' : 'Al corriente';
+  const anyNegative = budget.weeks.some((w) => w.available < 0);
+  const negativeWeeks = budget.weeks.filter((w) => w.available < 0).length;
+  const savingsHtml = `<div class="savings-block">
+      <div class="savings-head"><span class="mini-label">¿Cuánto quieres apartar?</span><span class="savings-pct">${budget.savingsRate}% de tu ingreso</span></div>
+      <div class="savings-chips" role="group" aria-label="Porcentaje de ahorro semanal">
+        ${SAVINGS_OPTIONS.map(([rate, label, zeroNote]) => `<button type="button" class="saving-btn" data-action="set-savings-rate" data-rate="${rate}" aria-pressed="${budget.savingsRate === rate}"><strong>${label}</strong><span>${zeroNote || `${fmtMoney(first.income * rate / 100)} por semana`}</span></button>`).join('')}
+      </div>
+      <p class="savings-note">${budget.savingsRate > 0
+        ? `Estás apartando <strong>${fmtMoney(first.savings)}</strong> por semana (${fmtMoney(budget.totals.savings)} en ${plural(budget.weeks.length, 'semana', 'semanas')}). Ese dinero no se suma a lo disponible.`
+        : 'Por ahora no apartamos ahorro. Con deuda revolvente puede tener más sentido pagar primero la tarjeta; tú decides.'}</p>
+    </div>`;
+  const weeksHtml = budget.weeks.map((w) => `<div class="budget-week">
+      <div class="budget-week-head"><strong>Semana ${w.index}${w.index === 1 ? ' · esta semana' : (w.index === 2 ? ' · próxima semana' : '')}</strong><span>${fmtDate(w.startISO, { year: false })} – ${fmtDate(w.endISO)}</span></div>
+      <div class="budget-lines">
+        <div class="budget-line"><span>Ingreso</span><strong>+${fmtMoney(w.income)}</strong></div>
+        <div class="budget-line"><span>Ahorro (${budget.savingsRate}%)</span><strong>${w.savings > 0 ? `−${fmtMoney(w.savings)}` : fmtMoney(0)}</strong></div>
+        <div class="budget-line"><span>Plan de tarjetas · ${planName}</span><strong>−${fmtMoney(w.cardPayment)}</strong></div>
+        <div class="budget-line"><span>Compromisos con débito</span><strong>−${fmtMoney(w.commitments)}</strong></div>
+        <div class="budget-line"><span>Gastos variables estimados</span><strong>−${fmtMoney(w.variableSpending)}</strong></div>
+        <div class="budget-line budget-line-total"><span>Disponible</span><strong class="${w.available < 0 ? 'is-negative' : ''}">${fmtSigned(w.available)}</strong></div>
+      </div>
+    </div>`).join('');
+  const warning = anyNegative
+    ? `<div class="inline-warning">${icon('alert', 16)}<span><strong>Tu plan y tus gastos superan tu ingreso</strong> ${negativeWeeks === 1 ? 'en una semana' : `en ${negativeWeeks} semanas`}. Si ya pagaste una tarjeta que aparece en el plan, importa el estado de débito más reciente para no contarla dos veces; si no, recorta gastos variables o cambia la meta en Plan.</span></div>`
+    : '';
+  return `<div class="section-head"><h2 class="section-title">Tu presupuesto semanal</h2><span class="section-count">Estimado</span></div>
+    <section class="card budget-card">
+      <div class="budget-hero">
+        <div class="budget-hero-top"><span class="mini-label">Esta semana te queda</span>${tag('estimado')}</div>
+        <div class="budget-amount${first.available < 0 ? ' is-negative' : ''}">${fmtSigned(first.available)}</div>
+        <p class="budget-hero-sub">Semana del ${fmtDate(first.startISO, { year: false })} al ${fmtDate(first.endISO)} · después de tu plan, compromisos, gastos y ahorro</p>
+      </div>
+      <div class="budget-next"><span>La próxima semana</span><strong class="${second.available < 0 ? 'is-negative' : ''}">${fmtSigned(second.available)}</strong></div>
+      ${savingsHtml}
+      <div class="budget-weeks">${weeksHtml}</div>
+      ${warning}
+      <p class="budget-note">${icon('info', 15)}<span>Es una estimación, no tu saldo bancario: el ingreso es el promedio de tus depósitos recurrentes; los gastos variables son tu gasto con débito/efectivo de los últimos 30 días sin los compromisos fijos; los compromisos se prorratean por semana (7/30). El plan de tarjetas sale de tus últimos estados de crédito y no registra pagos ya hechos.</span></p>
+      <a class="text-link budget-plan-link" href="#plan" data-nav="#plan">Cambiar meta de pago en Plan ${icon('chevronRight', 16)}</a>
+    </section>`;
+}
+
+function creditRecurringWithLabels() {
+  const items = aggregateRecurring(state.statements || []);
+  for (const r of items) {
+    const ids = new Set(r.statements || []);
+    const labels = [];
+    for (const c of state.cards || []) {
+      if ((state.statements || []).some((s) => s.id && ids.has(s.id) && s.cardId === c.id)) labels.push(cardLabel(c));
+    }
+    if (labels.length === 1) r.cardLabel = labels[0];
+    else if (labels.length > 1) r.cardLabel = `${labels.length} tarjetas`;
+  }
+  return items;
+}
+
+function renderCommitmentsSection(budget) {
+  const debitItems = budget.commitments.items || [];
+  const creditItems = creditRecurringWithLabels();
+  const creditTotal = creditItems.reduce((s, c) => s + c.amount, 0);
+  const count = debitItems.length + creditItems.length;
+  const debitHtml = debitItems.length ? `<div class="commit-group">
+      <div class="understand-head"><h3>Con débito</h3>${tag('calculado')}</div>
+      <div class="commit-list">${debitItems.map((it) => `<div class="commit-row">
+        <div class="commit-main" style="min-width:0">
+          <div class="commit-name">${esc(it.label)}</div>
+          <div class="commit-sub">${esc(bankName(it.bank))} débito${it.last4 ? ` •••• ${esc(it.last4)}` : ''} · ${fmtDate(it.date, { year: false })}</div>
+          <div class="commit-note">Se aparta en tu presupuesto semanal (compromisos).</div>
+        </div>
+        <div class="commit-right"><span class="commit-amount">${fmtMoney(it.amount)}</span></div>
+      </div>`).join('')}</div>
+      <p class="commit-total">Total detectado: <strong>${fmtMoney(budget.commitments.total)}</strong> · ${fmtMoney(budget.commitments.weekly)} por semana</p>
+    </div>` : '';
+  const creditHtml = creditItems.length ? `<div class="commit-group">
+      <div class="understand-head"><h3>Con tarjeta de crédito</h3>${tag('inferido')}</div>
+      <div class="commit-list">${creditItems.map((c) => `<div class="commit-row">
+        <div class="commit-main" style="min-width:0">
+          <div class="commit-name">${esc(c.merchant)}</div>
+          <div class="commit-sub">${esc(c.cardLabel || 'Tarjeta de crédito')} · ${c.status === 'recurrente' ? 'Recurrente' : 'Candidato'} · visto en ${plural(c.periodCount || 1, 'estado', 'estados')}</div>
+          <div class="commit-note">Se cobra con tarjeta: ya está dentro de tu deuda y tu plan de pagos; no se suma otra vez a la caja.</div>
+        </div>
+        <div class="commit-right"><span class="commit-amount">${fmtMoney(c.amount)}</span></div>
+      </div>`).join('')}</div>
+      <p class="commit-total">Suma de cargos detectados: <strong>${fmtMoney(creditTotal)}</strong> · ya incluida en tu deuda y tu plan</p>
+    </div>` : '';
+  const empty = !debitHtml && !creditHtml
+    ? `<div class="empty-note">${icon('info', 18)}<span>No detecté compromisos fijos conocidos (seguros, Smart Fit, suscripciones) en tus estados. Si tienes alguno que no aparece, es porque el comercio no está en los patrones reconocidos; no lo inventamos.</span></div>`
+    : '';
+  return `<div class="section-head"><h2 class="section-title">Compromisos y suscripciones</h2><span class="section-count">${count ? plural(count, 'detectado', 'detectados') : 'Ninguno'}</span></div>
+    <section class="card commit-card">
+      ${debitHtml}${creditHtml}${empty}
+      <p class="commit-footnote">Son candidatos detectados por patrón, no contratos confirmados. Los de débito ya van apartados en tu presupuesto semanal; los de tarjeta no se suman otra vez porque ya están en tu deuda y tu plan.</p>
+    </section>`;
 }
 
 function renderCaja() {
   const accounts = state.accounts || [];
   const cf = analyzeDebitActivity(state.transactions || [], accounts, { todayISO: todayISO() });
+  const plan = currentPlan();
+  const goalKey = state.planGoal === 'noInterest' ? 'noInterest' : 'current';
+  const budget = buildWeeklyBudget({ plan, cashflow: cf, savingsRate: state.savingsRate, goal: goalKey, todayISO: todayISO() });
   const windowLabel = cf.windowStart && cf.windowEnd ? `${fmtDate(cf.windowStart)} – ${fmtDate(cf.windowEnd)}` : 'sin movimientos';
   if (!accounts.length) {
     return `<div class="page-heading">
@@ -914,6 +1058,7 @@ function renderCaja() {
       <p class="hero-note">${icon('info', 15)}<span>${incomeNote}</span></p>
     </section>
     ${stats}
+    ${renderWeeklyBudgetCard(budget)}
     <div class="section-head"><h2 class="section-title">Lo que debes saber</h2><span class="section-count">De tu caja</span></div>
     <section class="card insight-card">
       <ul class="insight-list">${bullets.map((b) => `<li>${b}</li>`).join('')}</ul>
@@ -925,11 +1070,12 @@ function renderCaja() {
       ${catsHtml}
       <p class="scenario-note">Categorías automáticas por el comercio. Los retiros de efectivo (${fmtMoney(cf.spending.withdrawals)}) van aparte porque no se puede saber en qué se gastaron. Las compras con tarjeta de crédito no salen de caja: se pagan con tu plan de pagos.</p>
     </section>
+    ${renderCommitmentsSection(budget)}
     <div class="section-head"><h2 class="section-title">Tus cuentas de débito</h2><span class="section-count">${plural(accounts.length, 'cuenta', 'cuentas')}</span></div>
     ${accountsHtml}
     <div class="phase-footer card">
       <div class="eyebrow">${PHASE} · siguiente paso</div>
-      <p>Ya tienes tu ingreso detectado, tus gastos y tu plan de pagos. Lo siguiente es el presupuesto semanal automático (ingreso − ahorro − compromisos − gastos) y los contratos detectados.</p>
+      <p>Ya tienes tu ingreso, tus gastos, tu plan de pagos y tu presupuesto semanal. Lo siguiente es confirmar contratos, conciliar los pagos a tarjetas y sumar más formatos de banco.</p>
     </div>
   </div>`;
 }
@@ -1134,7 +1280,7 @@ function renderMemoria() {
 }
 
 function renderAjustes() {
-  const hasData = state.cards.length > 0;
+  const hasData = state.cards.length > 0 || state.accounts.length > 0;
   const demoBtn = state.appMode === 'demo'
     ? `<button type="button" class="btn btn-secondary" data-action="exit-demo">${icon('spark', 17)} Salir de los datos de ejemplo</button>`
     : '';
@@ -1162,8 +1308,8 @@ function renderAjustes() {
     </section>
     <section class="card settings-card">
       <h2 class="card-title">Acerca de Mi Semana</h2>
-      <p>Estás en la <strong>Fase 1B</strong> (versión ${APP_VERSION}). Lee estados de crédito de Nu y BBVA y de débito de BBVA, Banamex y Nu; arma tu situación de deuda, tu plan semanal de pagos y tu caja.</p>
-      <p class="muted">Lo siguiente: presupuesto semanal automático, contratos detectados, conciliación fina, más formatos y la IA que entiende tu situación (Fase 4).</p>
+      <p>Estás en la <strong>Fase 1B</strong> (versión ${APP_VERSION}). Lee estados de crédito de Nu y BBVA y de débito de BBVA, Banamex y Nu; arma tu situación de deuda, tu plan semanal de pagos, tu caja y tu presupuesto semanal (ingreso − ahorro − plan − compromisos − gastos).</p>
+      <p class="muted">Lo siguiente: confirmación de contratos, conciliación fina de pagos, más formatos y la IA que entiende tu situación (Fase 4).</p>
       <p class="fineprint fineprint-left">Para instalarla en tu teléfono: en Chrome o Edge, menú ⋮ → <em>Agregar a pantalla de inicio</em> o <em>Instalar app</em>.</p>
       <p class="fineprint fineprint-left">Lector local: ${PARSER_VERSION} · App: ${APP_VERSION} · Sin conexión con bancos.</p>
       <a class="btn btn-soft btn-block" href="./update.html">${icon('download', 18)} Forzar actualización de la app</a>
@@ -1836,6 +1982,13 @@ async function handleAction(action, el) {
       state.planGoal = el.getAttribute('data-goal') === 'noInterest' ? 'noInterest' : 'current';
       render({ keepScroll: true });
       break;
+    case 'set-savings-rate': {
+      const n = Number(el.getAttribute('data-rate'));
+      state.savingsRate = [0, 10, 20, 30].includes(n) ? n : 0;
+      await setMeta('savingsRate', state.savingsRate);
+      render({ keepScroll: true });
+      break;
+    }
     case 'edit-statement': await editStatement(el.getAttribute('data-statement-id')); break;
     case 'delete-statement': await deleteStatement(el.getAttribute('data-statement-id')); break;
     default: break;

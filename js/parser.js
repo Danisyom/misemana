@@ -68,7 +68,7 @@ const FIELD_PATTERNS = {
 
 const SERVICE_PATTERNS = [
   { kind: 'smartfit', re: /smart\s*fit|smartfit/i, name: () => 'Smart Fit' },
-  { kind: 'seguro', re: /\bseguros?\b|\bgnp\b|\bhdi\b|qu[aá]litas|\baxa\b|\bmapfre\b|\bzurich\b/i, name: (line) => (/moto/i.test(line) ? 'Seguro de moto' : 'Seguro') },
+  { kind: 'seguro', re: /\bseguros?\b|\bgnp\b|\bhdi\b|qu[aá]litas|\baxa\b|\bmapfre\b|\bzurich\b|segbbva|autoseguro/i, name: (line) => (/moto/i.test(line) ? 'Seguro de moto' : (/auto|segbbva/i.test(line) ? 'Seguro de auto (BBVA)' : 'Seguro')) },
   { kind: 'streaming', re: /netflix|spotify|disney\+|hbo|prime\s+video|amazon\s*prime|amazonprimesub|apple\.com\/bill|icloud|google\s*\*?\s*one|elevenlabs/i, name: (line) => {
     const known = [/netflix/i, /spotify/i, /disney/i, /hbo/i, /prime|amazon/i, /apple/i, /icloud/i, /google/i, /elevenlabs/i];
     const names = ['Streaming', 'Streaming', 'Streaming', 'Streaming', 'Amazon Prime', 'Apple', 'iCloud', 'Google One', 'ElevenLabs'];
@@ -1383,5 +1383,95 @@ export function analyzeDebitActivity(transactions, accounts, { todayISO = null }
     otherTransfersOut: { total: sumBy((t) => t.category === 'transfer_out' && !t.internal), count: countBy((t) => t.category === 'transfer_out' && !t.internal) },
     transactions: txs,
     accountsCount: (accounts || []).length,
+  };
+}
+
+// ---------- Presupuesto semanal (Fase 1B) ----------
+
+const DEBIT_COMMITMENT_SERVICES = /APPLE\.COM\/BILL|APPLE\s+ONE|GOOGLE\s*\*?\s*ONE|ELEVENLABS|NETFLIX|SPOTIFY|DISNEY\+?|HBO|PRIME\s+VIDEO|ICLOUD|YOUTUBE\s+PREMIUM|CHATGPT|OPENAI/i;
+const DEBIT_COMMITMENT_INSURANCE = /SEGUROS?\s+BANAMEX|VIDAC|SEGURO\s+DE\s+MOTO|\bGNP\b|QUAILITAS|\bAXA\b|MAPFRE|ZURICH/i;
+
+function commitmentLabelFor(description) {
+  const d = stripAccents(String(description || '')).toUpperCase();
+  if (/APPLE/.test(d)) return 'Apple.com/Bill';
+  if (/GOOGLE/.test(d)) return 'Google One';
+  if (/ELEVENLABS/.test(d)) return 'ElevenLabs';
+  if (/NETFLIX/.test(d)) return 'Netflix';
+  if (/SPOTIFY/.test(d)) return 'Spotify';
+  if (/ICLOUD/.test(d)) return 'iCloud';
+  if (/BANAMEX|VIDAC/.test(d)) return 'Seguros Banamex';
+  if (/MOTO/.test(d)) return 'Seguro de moto';
+  if (/AUTO|SEGBBVA/.test(d)) return 'Seguro de auto';
+  return 'Suscripción';
+}
+
+/** Cargos recurrentes que sí salen de débito/efectivo: van en C del presupuesto. */
+export function detectDebitCommitments(transactions, windowStart = null, windowEnd = null) {
+  const items = [];
+  for (const t of transactions || []) {
+    if (!t || t.internal || t.amount >= 0) continue;
+    if (windowStart && t.date < windowStart) continue;
+    if (windowEnd && t.date > windowEnd) continue;
+    const desc = stripAccents(String(t.description || '')).toUpperCase();
+    let matched = false;
+    if (t.subcategory === 'seguro' && DEBIT_COMMITMENT_INSURANCE.test(desc)) matched = true;
+    else if (t.subcategory === 'servicios' && DEBIT_COMMITMENT_SERVICES.test(desc)) matched = true;
+    if (!matched) continue;
+    items.push({ label: commitmentLabelFor(t.description), description: t.description, amount: round2(Math.abs(t.amount)), date: t.date, bank: t.bank || null, last4: t.last4 || null, source: 'debito' });
+  }
+  return { total: round2(items.reduce((s, x) => s + x.amount, 0)), count: items.length, items };
+}
+
+/**
+ * Presupuesto semanal automático:
+ *   Disponible = ingreso semanal − ahorro − plan de tarjetas − compromisos de débito − gastos variables.
+ * El ingreso y los gastos salen de analyzeDebitActivity; el plan, de buildPaymentPlan.
+ * Los compromisos de débito detectados se sacan de los gastos variables para no contarlos dos veces.
+ * Sin ingreso recurrente no se inventa presupuesto (hasIncome=false, weeks=[]).
+ */
+export function buildWeeklyBudget({ plan, cashflow, savingsRate = 0, goal = 'current', todayISO = null } = {}) {
+  const rate = [0, 10, 20, 30].includes(Number(savingsRate)) ? Number(savingsRate) : 0;
+  const g = plan?.goals?.[goal] || plan?.goals?.current || { total: 0, weeks: 0, schedule: [] };
+  const cf = cashflow || {};
+  const hasIncome = !!(cf.income && cf.income.amount > 0);
+  const commitments = detectDebitCommitments(cf.transactions || [], cf.windowStart || null, cf.windowEnd || null);
+  const spendingTotal = cf.spending?.total ?? 0;
+  const variableTotal = round2(Math.max(0, spendingTotal - commitments.total));
+  // La ventana de caja son 30 días: paso a promedio semanal.
+  const commitmentsWeekly = round2(commitments.total * 7 / 30);
+  const variableWeekly = round2(variableTotal * 7 / 30);
+  const planWeeks = g.weeks || 0;
+  const weekCount = Math.max(2, Math.min(4, planWeeks));
+  const baseISO = todayISO || plan?.updatedAt || new Date().toISOString().slice(0, 10);
+  const weeks = [];
+  if (hasIncome) {
+    for (let i = 0; i < weekCount; i++) {
+      const sched = g.schedule?.[i] || null;
+      const startISO = sched?.startISO || addDaysISO(baseISO, i * 7);
+      const endISO = sched?.endISO || addDaysISO(baseISO, i * 7 + 6);
+      const income = round2(cf.income.amount);
+      const savings = round2(income * rate / 100);
+      const cardPayment = round2(sched?.amount || 0);
+      const available = round2(income - savings - cardPayment - commitmentsWeekly - variableWeekly);
+      weeks.push({ index: i + 1, startISO, endISO, income, savings, cardPayment, commitments: commitmentsWeekly, variableSpending: variableWeekly, available });
+    }
+  }
+  const totals = {
+    income: round2(weeks.reduce((s, w) => s + w.income, 0)),
+    savings: round2(weeks.reduce((s, w) => s + w.savings, 0)),
+    cardPayment: round2(weeks.reduce((s, w) => s + w.cardPayment, 0)),
+    commitments: round2(weeks.reduce((s, w) => s + w.commitments, 0)),
+    variableSpending: round2(weeks.reduce((s, w) => s + w.variableSpending, 0)),
+    available: round2(weeks.reduce((s, w) => s + w.available, 0)),
+  };
+  return {
+    goal, savingsRate: rate, hasIncome, weeks, weekCount,
+    commitments: { ...commitments, weekly: commitmentsWeekly },
+    variableSpending: { total: variableTotal, weekly: variableWeekly },
+    plan: { goal, total: g.total || 0, weeks: planWeeks, cardCount: g.cardCount || 0, schedule: g.schedule || [] },
+    totals,
+    income: cf.income || null,
+    windowStart: cf.windowStart || null,
+    windowEnd: cf.windowEnd || null,
   };
 }

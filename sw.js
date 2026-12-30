@@ -1,6 +1,6 @@
 // Mi Semana — service worker. Cachea la app para usarla sin internet y
 // prioriza la red cuando hay conexión para que las actualizaciones lleguen solas.
-const VERSION = 'mi-semana-1b-v2';
+const VERSION = 'mi-semana-1b-v3';
 const CORE = [
   './',
   './index.html',

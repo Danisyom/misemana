@@ -1,6 +1,6 @@
-# Mi Semana — Fase 1A + plan semanal (Fase 1B)
+# Mi Semana — Fase 1A + plan semanal, caja y presupuesto (Fase 1B)
 
-**Tu dinero, en claro.** App web instalable (PWA) para Android que lee estados de cuenta en PDF (crédito de Nu y BBVA; débito de BBVA, Banamex y Nu) directamente en tu teléfono y arma tu situación de deuda, tu plan semanal de pagos y tu caja: ingreso detectado, gastos, pagos a tarjetas y movimientos. Sin capturar datos, sin contraseñas bancarias y sin subir el PDF a internet.
+**Tu dinero, en claro.** App web instalable (PWA) para Android que lee estados de cuenta en PDF (crédito de Nu y BBVA; débito de BBVA, Banamex y Nu) directamente en tu teléfono y arma tu situación de deuda, tu plan semanal de pagos, tu caja (ingreso detectado, gastos, pagos a tarjetas y movimientos) y tu presupuesto semanal. Sin capturar datos, sin contraseñas bancarias y sin subir el PDF a internet.
 
 **Enlace:** https://danisyom.github.io/misemana/
 **Repositorio:** https://github.com/Danisyom/misemana
@@ -16,15 +16,16 @@
 - **"Lo que debes saber" y "Entiende tu estado":** explicaciones locales y deterministas con tus cifras: opciones de pago, cuánto tardarías y cuánto pagarías de intereses si pagas solo el mínimo, desglose de intereses + IVA, uso de tu límite de crédito y glosario. Sin IA en la nube: no inventa datos.
 - **Plan semanal de pagos (Fase 1B):** con tus últimos estados, calcula cuánto pagar esta semana y las siguientes hasta la fecha límite. Dos metas: **Al corriente** (pago mínimo + mensualidad MSI cuando el estado los separa) y **Sin intereses** (pago para no generar intereses + mensualidad MSI). Suma varias tarjetas, reparte el total en pagos parejos y muestra el desglose. Es una propuesta estimada: aún no registra pagos ni incluye compras posteriores al corte.
 - **Caja (débito, Fase 1B):** nueva pestaña **Caja**. Con tus estados de débito detecta tu **ingreso semanal recurrente** (solo depósitos con patrón, p. ej. Banorte; si no hay patrón, no inventa), tus **gastos con débito/efectivo** por categoría, tus **pagos a tarjetas**, las **transferencias entre tus cuentas** (no cuentan como ingreso ni gasto) y las transferencias a terceros. Muestra cada cuenta con su saldo, periodo y todos sus movimientos clasificados.
+- **Presupuesto semanal y compromisos (v0.5.0):** en **Caja** calcula cuánto te queda esta semana y la próxima: ingreso semanal − ahorro − plan de tarjetas − compromisos con débito − gastos variables estimados. Puedes elegir cuánto apartar (0%, 10%, 20% o 30% de tu ingreso; se guarda en tu teléfono). Verás el desglose de cada semana, un aviso si el plan y los gastos superan tu ingreso y la explicación de la fórmula. La sección **Compromisos y suscripciones** separa los cargos con débito (se apartan en el presupuesto) de los que se cobran con tarjeta (ya están dentro de tu deuda y tu plan; no se suman otra vez). Son candidatos detectados por patrón, no contratos confirmados. Sin ingreso recurrente no se inventa presupuesto. En **Situación** aparece un resumen de "esta semana".
 - **Memoria local:** registro de eventos (importaciones, correcciones, exportaciones, etc.).
-- **Respaldo:** exportar e importar un JSON con tarjetas, estados, MSI y eventos. Se puede fusionar o reemplazar. No incluye PDFs.
+- **Respaldo:** exportar e importar un JSON con tarjetas, estados, cuentas de débito, movimientos, MSI y eventos. Se puede fusionar o reemplazar. No incluye PDFs. La preferencia de ahorro (0–30%) es local y no va en el respaldo.
 - **Datos de ejemplo** para conocer la app sin usar estados reales.
 - **Funciona sin internet** después de la primera carga (service worker). La importación de PDFs también es local.
 - **Se actualiza sola (desde v0.2.1):** con internet, el service worker sirve primero la versión más reciente y guarda copia para cuando no hay red. La app busca actualizaciones al abrir y al volver a primer plano.
 
 ## Qué no hace todavía
 
-- No lee todavía estados de crédito de Banamex ni de Revolut (Banamex solo se lee en débito). Tampoco hay todavía presupuesto semanal automático (ingreso − ahorro − compromisos − gastos), contratos ni conciliación fina de pagos; el ingreso detectado, los gastos, el plan de pagos y el enlace de transferencias internas ya están.
+- No lee todavía estados de crédito de Banamex ni de Revolut (Banamex solo se lee en débito). Tampoco hay todavía confirmación de contratos ni conciliación fina de pagos; el ingreso detectado, los gastos, el plan de pagos, el presupuesto semanal, los compromisos detectados y el enlace de transferencias internas ya están.
 - No hay IA conversacional en esta fase: las explicaciones son locales, deterministas y usan tus cifras; la IA que entiende tu situación llega en la Fase 4.
 - No hay conexión automática con bancos ni se piden credenciales.
 - No interpreta capturas o fotos: por ahora solo PDFs con texto. Si un PDF es una imagen escaneada, lo avisa y no inventa datos.
@@ -44,7 +45,7 @@ La app se actualiza sola cuando hay internet: al abrirla o volver a ella descarg
 
 1. Abre **https://danisyom.github.io/misemana/update.html** en el mismo navegador donde usas la app (Chrome o Edge).
 2. La página dice “Actualizando Mi Semana…”, limpia la caché de la app y vuelve a abrirla. **No borra tus tarjetas, estados ni memoria.**
-3. Comprueba en **Ajustes → Acerca de Mi Semana** que diga **App 0.4.0 · Lector local 1a-0.2**.
+3. Comprueba en **Ajustes → Acerca de Mi Semana** que diga **App 0.5.0 · Lector local 1a-0.2**.
 
 También puedes usar **Ajustes → Forzar actualización de la app** (hace lo mismo desde dentro de la app).
 
@@ -70,6 +71,6 @@ También puedes usar **Ajustes → Forzar actualización de la app** (hace lo mi
 
 ## Lo que sigue
 
-**Fase 1B (en curso):** ya están el plan semanal de pagos y la caja (débito, ingreso detectado, gastos y movimientos). Siguen el presupuesto semanal automático (ingreso − ahorro − compromisos − gastos), los contratos detectados, la conciliación fina de pagos y más formatos de banco. Después: rutinas (Excel), APK con recordatorios y notificaciones, fotos, IA que entiende tu situación y, más adelante, evaluación de open banking.
+**Fase 1B (en curso):** ya están el plan semanal de pagos, la caja (débito, ingreso detectado, gastos y movimientos) y el presupuesto semanal con compromisos detectados. Siguen la confirmación de contratos, la conciliación fina de pagos y más formatos de banco. Después: rutinas (Excel), APK con recordatorios y notificaciones, fotos, IA que entiende tu situación y, más adelante, evaluación de open banking.
 
 Hecho para usarse en el teléfono, sin publicidad y sin venta de datos.
