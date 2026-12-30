@@ -7,6 +7,7 @@ import {
   getField, formatSpanishDate, msiSummary, parseAmount, parseDate,
   PARSER_VERSION, buildPaymentPlan, detectStatementKind, parseDebitStatementText,
   analyzeDebitActivity, DEBIT_CATEGORY_LABELS, buildWeeklyBudget, applyPaidCards, suggestCardPayments,
+  detectDebitCommitments,
 } from './parser.js';
 import { buildDemoText, localISO } from './demo.js';
 import {
@@ -15,7 +16,7 @@ import {
 import { extractPdfText, isPasswordError } from './pdf-text.js';
 
 const PHASE = 'Fase 1B';
-const APP_VERSION = '0.7.0';
+const APP_VERSION = '0.8.0';
 const MONTHS_SHORT = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 
@@ -186,6 +187,7 @@ function tag(method) {
     estimado: ['Estimado', 'tag-estimado', 'Es un cálculo o una estimación; no viene escrito en el estado.'],
     calculado: ['Calculado', 'tag-calculado', 'Calculado por la app a partir de los datos del estado.'],
     corregido: ['Corregido', 'tag-corregido', 'Dato corregido por ti.'],
+    confirmado: ['Confirmado', 'tag-confirmado', 'Lo confirmaste tú; no es una verificación del banco.'],
     falta: ['Falta', 'tag-falta', 'No se encontró en el texto de este estado.'],
   };
   const [label, cls, title] = map[method] || map.inferido;
@@ -221,6 +223,7 @@ const state = {
   transactions: [],
   cardPayments: [],
   paymentDismissals: [],
+  contractDecisions: {},
   events: [],
   route: { tab: 'situacion' },
   pending: null,
@@ -448,6 +451,10 @@ async function loadData() {
     .filter((p) => p && typeof p === 'object' && typeof p.statementId === 'string' && validStatementIds.has(p.statementId));
   const savedDismissals = await getMeta('paymentDismissals', []);
   state.paymentDismissals = (Array.isArray(savedDismissals) ? savedDismissals : []).filter((k) => typeof k === 'string').slice(0, 500);
+  const savedContracts = await getMeta('contractDecisions', {});
+  state.contractDecisions = (savedContracts && typeof savedContracts === 'object' && !Array.isArray(savedContracts))
+    ? Object.fromEntries(Object.entries(savedContracts).filter(([k, v]) => typeof k === 'string' && v && ['confirmed', 'dismissed'].includes(v.status)))
+    : {};
 }
 async function addEvent(type, summary, detail = {}) {
   const ev = { id: uid('ev'), ts: new Date().toISOString(), type, summary, detail };
@@ -491,6 +498,17 @@ function reconciliationOptions() {
     dismissals: [...(state.paymentDismissals || []), ...appliedKeys],
     goal: state.planGoal === 'noInterest' ? 'noInterest' : 'current',
   };
+}
+// Compromisos con débito que la persona descartó (“no es mío”): dejan de apartarse como fijos.
+function excludedCommitmentKeys() {
+  return Object.entries(state.contractDecisions || {})
+    .filter(([k, v]) => k.startsWith('debit|') && v && v.status === 'dismissed')
+    .map(([k]) => k);
+}
+function nextMonthISO(iso) {
+  const d = parseISODate(iso);
+  if (!d) return null;
+  return localISO(new Date(d.getFullYear(), d.getMonth() + 1, d.getDate(), 12, 0, 0));
 }
 
 // ---------- Formularios de estado ----------
@@ -653,12 +671,12 @@ function renderRecurring(items, { emptyText = 'No detecté cargos recurrentes co
   if (!items || !items.length) return `<div class="empty-note">${icon('info', 18)}<span>${esc(emptyText)}</span></div>`;
   return `<div class="recurring-list">${items.map((c) => {
     const isRec = c.status === 'recurrente';
-    const sub = c.periodCount ? `${isRec ? 'Recurrente' : 'Candidato'} · visto en ${plural(c.periodCount, 'estado', 'estados')}` : 'Detectado en este estado';
+    const sub = `${c.periodCount ? `${isRec ? 'Recurrente' : 'Candidato'} · visto en ${plural(c.periodCount, 'estado', 'estados')}` : 'Detectado en este estado'}${c.confirmed ? ' · Confirmado por ti' : ''}`;
     const ic = c.keyword === 'smartfit' ? 'situacion' : c.keyword === 'seguro' ? 'shield' : c.keyword === 'streaming' ? 'spark' : 'file';
     return `<div class="recurring-row">
       <span class="recurring-ico">${icon(ic, 18)}</span>
       <div class="recurring-main"><div class="recurring-name">${esc(c.merchant)}${c.cardLabel ? `<span class="recurring-card">${esc(c.cardLabel)}</span>` : ''}</div><div class="recurring-sub">${esc(sub)}</div></div>
-      <div class="recurring-right"><span class="recurring-amount">${fmtMoney(c.amount)}</span>${tag('inferido')}</div>
+      <div class="recurring-right"><span class="recurring-amount">${fmtMoney(c.amount)}</span>${c.confirmed ? tag('confirmado') : tag('inferido')}</div>
     </div>`;
   }).join('')}</div>`;
 }
@@ -794,11 +812,34 @@ function renderEmpty() {
       <section class="phase-note card">
         <div class="eyebrow">${PHASE} · lo que ya hace</div>
         <p>Lee estados de crédito de <strong>Nu y BBVA</strong> y de débito de <strong>BBVA, Banamex y Nu</strong>. Arma tu situación de deuda, tu plan semanal de pagos, tu caja y tu presupuesto semanal: ingreso detectado, gastos, compromisos y movimientos.</p>
-        <p class="muted">Lo siguiente: confirmación de contratos, más formatos de banco y la IA que entiende tu situación (Fase 4).</p>
+        <p class="muted">Lo siguiente: APK con recordatorios/notificaciones, más formatos de banco y la IA que entiende tu situación (Fase 4).</p>
       </section>
       <p class="fineprint">¿Cómo consigo mi estado? En la app de tu banco: <em>Estado de cuenta → Descargar PDF</em>. Guárdalo y compártelo aquí. Si está protegido, te pediremos su contraseña solo para abrirlo.</p>
     </main>
   </div>`;
+}
+
+function homeRemindersCard(plan, entries, paidMap) {
+  const goalKey = state.planGoal === 'noInterest' ? 'noInterest' : 'current';
+  const goalName = goalKey === 'noInterest' ? 'Sin intereses' : 'Al corriente';
+  const rows = [];
+  for (const { card, statement, sum } of entries) {
+    if (paidMap.has(statement.id)) continue;
+    const d = sum.daysToDue;
+    if (d == null || d > 14) continue;
+    const c = plan.cards.find((x) => x.statementId === statement.id);
+    const target = c?.targets?.[goalKey]?.amount ?? null;
+    const when = d < 0 ? `Venció hace ${plural(Math.abs(d), 'día', 'días')}` : d === 0 ? 'Vence hoy' : d === 1 ? 'Vence mañana' : `Vence en ${plural(d, 'día', 'días')}`;
+    rows.push({ d, html: `<div class="reminder-row${d < 0 ? ' is-overdue' : ''}"><span class="reminder-ico">${icon('calendar', 16)}</span><div class="reminder-main"><strong>${esc(cardLabel(card))}</strong><span>${esc(when)}${target != null ? ` · ${fmtMoney(target)}` : ''} · ${goalName}</span></div><a class="text-link" href="#plan" data-nav="#plan">Ver plan ${icon('chevronRight', 14)}</a></div>` });
+  }
+  rows.sort((a, b) => a.d - b.d);
+  if (!rows.length) return '';
+  return `<section class="card reminder-card">
+    <div class="freshness-head">${icon('clock', 18)}<strong>Recordatorios de pago</strong></div>
+    <p class="reminder-sub">Lo que vence en los próximos 14 días (o ya venció), según tus últimos estados. Se ve al abrir la app; todavía no suena con la app cerrada.</p>
+    <div class="reminder-list">${rows.map((r) => r.html).join('')}</div>
+    <p class="reminder-note">Si ya pagaste, márcalo en Plan o importa tu estado más reciente. El monto es el de tu meta ${goalName}. La app no verifica el pago con el banco.</p>
+  </section>`;
 }
 
 function renderHome() {
@@ -829,17 +870,10 @@ function renderHome() {
   const freshBits = [];
   if (creditLatest) freshBits.push(`Tarjetas: cortes hasta el ${fmtDate(creditLatest)} (${creditFresh.age})`);
   if (debitEnd) freshBits.push(`Débito: movimientos hasta el ${fmtDate(debitEnd)} (${debitFresh.age})`);
-  const recurring = aggregateRecurring(state.statements);
-  // etiquetar recurrente con la tarjeta
-  for (const r of recurring) {
-    const ids = new Set(r.statements || []);
-    const labels = [];
-    for (const c of state.cards) {
-      if ((state.statements || []).some((s) => s.id && ids.has(s.id) && s.cardId === c.id)) labels.push(cardLabel(c));
-    }
-    if (labels.length === 1) r.cardLabel = labels[0];
-    else if (labels.length > 1) r.cardLabel = `${labels.length} tarjetas`;
-  }
+  // Recurrentes con tarjeta: los descartados no se muestran; los confirmados se marcan.
+  const recurring = creditRecurringWithLabels()
+    .filter((r) => state.contractDecisions?.[r.contractKey]?.status !== 'dismissed')
+    .map((r) => ({ ...r, confirmed: state.contractDecisions?.[r.contractKey]?.status === 'confirmed' }));
   const issues = [];
   for (const e of entries) {
     if (e.statement.issues?.length) issues.push({ card: e.card, statement: e.statement, issues: e.statement.issues });
@@ -922,7 +956,7 @@ function renderHome() {
   let budgetTeaser = '';
   if (cfHome) {
     const goalHome = state.planGoal === 'noInterest' ? 'noInterest' : 'current';
-    const budgetHome = buildWeeklyBudget({ plan, cashflow: cfHome, savingsRate: state.savingsRate, goal: goalHome, todayISO: todayISO() });
+    const budgetHome = buildWeeklyBudget({ plan, cashflow: cfHome, savingsRate: state.savingsRate, goal: goalHome, todayISO: todayISO(), excludedCommitments: excludedCommitmentKeys() });
     if (budgetHome.hasIncome && budgetHome.weeks.length) {
       const w = budgetHome.weeks[0];
       const w2 = budgetHome.weeks[1];
@@ -950,6 +984,7 @@ function renderHome() {
       title: 'Qué tan al día está tu información',
       body: `<p>${esc(freshBits.join(' · '))}. Hoy es ${fmtDate(todayISO())}.</p><p class="muted">La app no se conecta a tu banco: no es tiempo real. ${homeStale ? 'Lo que pasó después de esas fechas no está incluido, así que tu deuda, gastos y plan pueden cambiar.' : 'Lo que pasó después de esas fechas no está incluido.'}</p>`,
     })}
+    ${homeRemindersCard(plan, entries, paidMap)}
     <section class="hero-card">
       <div class="hero-glow" aria-hidden="true"></div>
       <div class="hero-top"><span class="hero-label">Deuda estimada al corte</span><span class="hero-chip">${incomplete ? 'Estimado parcial' : 'Calculado'}</span></div>
@@ -977,7 +1012,7 @@ function renderHome() {
     ${issuesBlock}
     <div class="phase-footer card">
       <div class="eyebrow">${PHASE} · siguiente paso</div>
-      <p>Ya tienes plan, caja y presupuesto semanal, con las fechas de tus estados a la vista. La app también revisa los pagos a tarjeta de tu débito y te los propone cuando coinciden con tu plan. Siguen la confirmación de contratos, más formatos de banco y la IA que entiende tu situación (Fase 4).</p>
+      <p>Ya tienes plan, caja y presupuesto semanal, con las fechas de tus estados a la vista. La app revisa los pagos a tarjeta de tu débito, te recuerda los pagos próximos y te deja confirmar tus contratos. Siguen el APK con notificaciones, más formatos de banco y la IA que entiende tu situación (Fase 4).</p>
     </div>`;
 }
 
@@ -1048,51 +1083,106 @@ function creditRecurringWithLabels() {
   for (const r of items) {
     const ids = new Set(r.statements || []);
     const labels = [];
+    const cardIds = [];
     for (const c of state.cards || []) {
-      if ((state.statements || []).some((s) => s.id && ids.has(s.id) && s.cardId === c.id)) labels.push(cardLabel(c));
+      if ((state.statements || []).some((s) => s.id && ids.has(s.id) && s.cardId === c.id)) { labels.push(cardLabel(c)); cardIds.push(c.id); }
     }
     if (labels.length === 1) r.cardLabel = labels[0];
     else if (labels.length > 1) r.cardLabel = `${labels.length} tarjetas`;
+    r.cardIds = [...new Set(cardIds)].sort();
+    r.contractKey = `credit|${r.keyword}|${r.merchant}|${r.cardIds.join(',')}`;
   }
   return items;
 }
 
-function renderCommitmentsSection(budget) {
-  const debitItems = budget.commitments.items || [];
-  const creditItems = creditRecurringWithLabels();
-  const creditTotal = creditItems.reduce((s, c) => s + c.amount, 0);
-  const count = debitItems.length + creditItems.length;
-  const debitHtml = debitItems.length ? `<div class="commit-group">
-      <div class="understand-head"><h3>Con débito</h3>${tag('calculado')}</div>
-      <div class="commit-list">${debitItems.map((it) => `<div class="commit-row">
+function renderCommitmentsSection(budget, allDebitItems = null) {
+  const decisions = state.contractDecisions || {};
+  const debitAll = (allDebitItems || budget.commitments.items || []).map((it) => {
+    const key = it.key || `debit|${it.label}|${it.bank || 'banco'}|${it.last4 || 'sin-terminacion'}`;
+    const d = decisions[key]?.status || 'candidate';
+    return { ...it, key, decision: d, confirmed: d === 'confirmed' };
+  });
+  const creditAll = creditRecurringWithLabels().map((c) => {
+    const d = decisions[c.contractKey]?.status || 'candidate';
+    return { ...c, key: c.contractKey, decision: d, confirmed: d === 'confirmed' };
+  });
+  const activeDebit = debitAll.filter((it) => it.decision !== 'dismissed');
+  const dismissedDebit = debitAll.filter((it) => it.decision === 'dismissed');
+  const activeCredit = creditAll.filter((c) => c.decision !== 'dismissed');
+  const dismissedCredit = creditAll.filter((c) => c.decision === 'dismissed');
+  const activeTotal = activeDebit.length + activeCredit.length;
+  const confirmedCount = [...activeDebit, ...activeCredit].filter((x) => x.confirmed).length;
+  const dismissedCount = dismissedDebit.length + dismissedCredit.length;
+  const debitTotal = activeDebit.reduce((s, it) => s + it.amount, 0);
+  const debitWeekly = debitTotal * 7 / 30;
+  const creditTotal = activeCredit.reduce((s, c) => s + c.amount, 0);
+  const actionsFor = (key, label, confirmed) => `<div class="commit-actions">
+      ${confirmed
+        ? `<button type="button" class="btn btn-small btn-ghost" data-action="set-contract-decision" data-key="${esc(key)}" data-status="candidate" data-label="${esc(label)}">Quitar confirmación</button>`
+        : `<button type="button" class="btn btn-small btn-soft" data-action="set-contract-decision" data-key="${esc(key)}" data-status="confirmed" data-label="${esc(label)}">${icon('check', 14)} Confirmar</button>
+           <button type="button" class="btn btn-small btn-secondary" data-action="set-contract-decision" data-key="${esc(key)}" data-status="dismissed" data-label="${esc(label)}">No es mío</button>`}
+    </div>`;
+  const debitRows = activeDebit.map((it) => {
+    const nextDate = it.confirmed ? nextMonthISO(it.date) : null;
+    const note = it.confirmed
+      ? `Se aparta en tu presupuesto semanal.${nextDate ? ` Próximo cargo estimado: ~${fmtDate(nextDate)} (mensual; calculado con tu último cargo del ${fmtDate(it.date, { year: false })}).` : ''}`
+      : 'Se aparta en tu presupuesto semanal. ¿Es un contrato fijo tuyo? Confírmalo o márcalo como “no es mío”.';
+    return `<div class="commit-row${it.confirmed ? ' is-confirmed' : ''}">
         <div class="commit-main" style="min-width:0">
-          <div class="commit-name">${esc(it.label)}</div>
-          <div class="commit-sub">${esc(bankName(it.bank))} débito${it.last4 ? ` •••• ${esc(it.last4)}` : ''} · ${fmtDate(it.date, { year: false })}</div>
-          <div class="commit-note">Se aparta en tu presupuesto semanal (compromisos).</div>
+          <div class="commit-name">${esc(it.label)}${it.confirmed ? ` ${tag('confirmado')}` : ''}</div>
+          <div class="commit-sub">${esc(bankName(it.bank))} débito${it.last4 ? ` •••• ${esc(it.last4)}` : ''} · último cargo ${fmtDate(it.date, { year: false })}</div>
+          <div class="commit-note">${esc(note)}</div>
+          ${actionsFor(it.key, it.label, it.confirmed)}
         </div>
         <div class="commit-right"><span class="commit-amount">${fmtMoney(it.amount)}</span></div>
-      </div>`).join('')}</div>
-      <p class="commit-total">Total detectado: <strong>${fmtMoney(budget.commitments.total)}</strong> · ${fmtMoney(budget.commitments.weekly)} por semana</p>
-    </div>` : '';
-  const creditHtml = creditItems.length ? `<div class="commit-group">
-      <div class="understand-head"><h3>Con tarjeta de crédito</h3>${tag('inferido')}</div>
-      <div class="commit-list">${creditItems.map((c) => `<div class="commit-row">
+      </div>`;
+  }).join('');
+  const creditRows = activeCredit.map((c) => `<div class="commit-row${c.confirmed ? ' is-confirmed' : ''}">
         <div class="commit-main" style="min-width:0">
-          <div class="commit-name">${esc(c.merchant)}</div>
+          <div class="commit-name">${esc(c.merchant)}${c.confirmed ? ` ${tag('confirmado')}` : ''}</div>
           <div class="commit-sub">${esc(c.cardLabel || 'Tarjeta de crédito')} · ${c.status === 'recurrente' ? 'Recurrente' : 'Candidato'} · visto en ${plural(c.periodCount || 1, 'estado', 'estados')}</div>
           <div class="commit-note">Se cobra con tarjeta: ya está dentro de tu deuda y tu plan de pagos; no se suma otra vez a la caja.</div>
+          ${actionsFor(c.key, c.merchant, c.confirmed)}
         </div>
         <div class="commit-right"><span class="commit-amount">${fmtMoney(c.amount)}</span></div>
-      </div>`).join('')}</div>
+      </div>`).join('');
+  const debitHtml = activeDebit.length ? `<div class="commit-group">
+      <div class="understand-head"><h3>Con débito</h3>${tag('calculado')}</div>
+      <div class="commit-list">${debitRows}</div>
+      <p class="commit-total">Total detectado: <strong>${fmtMoney(debitTotal)}</strong> · ${fmtMoney(debitWeekly)} por semana</p>
+    </div>` : '';
+  const creditHtml = activeCredit.length ? `<div class="commit-group">
+      <div class="understand-head"><h3>Con tarjeta de crédito</h3>${tag('inferido')}</div>
+      <div class="commit-list">${creditRows}</div>
       <p class="commit-total">Suma de cargos detectados: <strong>${fmtMoney(creditTotal)}</strong> · ya incluida en tu deuda y tu plan</p>
     </div>` : '';
+  const dismissedRows = [
+    ...dismissedDebit.map((it) => `<div class="commit-row is-dismissed">
+        <div class="commit-main" style="min-width:0">
+          <div class="commit-name">${esc(it.label)}</div>
+          <div class="commit-sub">Con débito · ${esc(bankName(it.bank))}${it.last4 ? ` •••• ${esc(it.last4)}` : ''} · último cargo ${fmtDate(it.date, { year: false })}</div>
+          <div class="commit-actions"><button type="button" class="btn btn-small btn-secondary" data-action="set-contract-decision" data-key="${esc(it.key)}" data-status="candidate" data-label="${esc(it.label)}">Restablecer</button></div>
+        </div>
+        <div class="commit-right"><span class="commit-amount">${fmtMoney(it.amount)}</span></div>
+      </div>`),
+    ...dismissedCredit.map((c) => `<div class="commit-row is-dismissed">
+        <div class="commit-main" style="min-width:0">
+          <div class="commit-name">${esc(c.merchant)}</div>
+          <div class="commit-sub">Con tarjeta · ${esc(c.cardLabel || 'Tarjeta de crédito')}</div>
+          <div class="commit-actions"><button type="button" class="btn btn-small btn-secondary" data-action="set-contract-decision" data-key="${esc(c.key)}" data-status="candidate" data-label="${esc(c.merchant)}">Restablecer</button></div>
+        </div>
+        <div class="commit-right"><span class="commit-amount">${fmtMoney(c.amount)}</span></div>
+      </div>`),
+  ].join('');
   const empty = !debitHtml && !creditHtml
-    ? `<div class="empty-note">${icon('info', 18)}<span>No detecté compromisos fijos conocidos (seguros, Smart Fit, suscripciones) en tus estados. Si tienes alguno que no aparece, es porque el comercio no está en los patrones reconocidos; no lo inventamos.</span></div>`
+    ? `<div class="empty-note">${icon('info', 18)}<span>${dismissedCount ? 'No tienes compromisos activos: descartaste todos los que detecté. Puedes restablecerlos abajo.' : 'No detecté compromisos fijos conocidos (seguros, Smart Fit, suscripciones) en tus estados. Si tienes alguno que no aparece, es porque el comercio no está en los patrones reconocidos; no lo inventamos.'}</span></div>`
     : '';
-  return `<div class="section-head"><h2 class="section-title">Compromisos y suscripciones</h2><span class="section-count">${count ? plural(count, 'detectado', 'detectados') : 'Ninguno'}</span></div>
+  const countLabel = activeTotal ? (confirmedCount ? `${confirmedCount} de ${activeTotal} confirmado${activeTotal === 1 ? '' : 's'}` : plural(activeTotal, 'detectado', 'detectados')) : 'Ninguno';
+  return `<div class="section-head"><h2 class="section-title">Compromisos y suscripciones</h2><span class="section-count">${countLabel}</span></div>
     <section class="card commit-card">
       ${debitHtml}${creditHtml}${empty}
-      <p class="commit-footnote">Son candidatos detectados por patrón, no contratos confirmados. Los de débito ya van apartados en tu presupuesto semanal; los de tarjeta no se suman otra vez porque ya están en tu deuda y tu plan.</p>
+      ${dismissedCount ? `<details class="commit-dismissed"><summary>Descartados (${dismissedCount})</summary><div class="commit-list">${dismissedRows}</div></details>` : ''}
+      <p class="commit-footnote">Confirma los que sí tienes; “No es mío” los oculta y, si son con débito, dejan de apartarse como fijos (su cargo sigue en tus gastos variables). Los confirmados son tu declaración: la app no verifica contratos con el banco. Los de tarjeta ya están dentro de tu deuda y tu plan y no se suman otra vez.</p>
     </section>`;
 }
 
@@ -1101,11 +1191,12 @@ function renderCaja() {
   const cf = analyzeDebitActivity(state.transactions || [], accounts, { todayISO: todayISO() });
   const plan = currentPlan();
   const goalKey = state.planGoal === 'noInterest' ? 'noInterest' : 'current';
-  const budget = buildWeeklyBudget({ plan, cashflow: cf, savingsRate: state.savingsRate, goal: goalKey, todayISO: todayISO() });
+  const budget = buildWeeklyBudget({ plan, cashflow: cf, savingsRate: state.savingsRate, goal: goalKey, todayISO: todayISO(), excludedCommitments: excludedCommitmentKeys() });
   const windowLabel = cf.windowStart && cf.windowEnd ? `${fmtDate(cf.windowStart)} – ${fmtDate(cf.windowEnd)}` : 'sin movimientos';
   const dataEnd = cf.windowEnd || latestISO(accounts.map((a) => a.cutDate));
   const dataFresh = freshnessOf(dataEnd);
   const cajaSuggestions = suggestCardPayments(plan, reconciliationOptions());
+  const allDebitCommitments = detectDebitCommitments(cf.transactions || [], cf.windowStart || null, cf.windowEnd || null);
   if (!accounts.length) {
     return `<div class="page-heading">
         <p class="eyebrow">Tu caja · ${PHASE}</p>
@@ -1224,13 +1315,13 @@ function renderCaja() {
       ${catsHtml}
       <p class="scenario-note">Categorías automáticas por el comercio. Los retiros de efectivo (${fmtMoney(cf.spending.withdrawals)}) van aparte porque no se puede saber en qué se gastaron. Las compras con tarjeta de crédito no salen de caja: se pagan con tu plan de pagos.</p>
     </section>
-    ${renderCommitmentsSection(budget)}
+    ${renderCommitmentsSection(budget, allDebitCommitments.items)}
     <div class="section-head"><h2 class="section-title">Tus cuentas de débito</h2><span class="section-count">${plural(accounts.length, 'cuenta', 'cuentas')}</span></div>
     <p class="fineprint fineprint-left section-hint">Los saldos de cada cuenta son al día de corte de su estado, no los de hoy. Ábrela y toca <strong>“Actualizar saldo de hoy”</strong> para poner el que ves en tu banco; se guarda con la fecha de hoy y no cambia tus movimientos.</p>
     ${accountsHtml}
     <div class="phase-footer card">
       <div class="eyebrow">${PHASE} · siguiente paso</div>
-      <p>Ya tienes tu ingreso, tus gastos, tu plan de pagos y tu presupuesto semanal, con las fechas de tus estados a la vista y tu saldo actual opcional. Ahora la app también te propone los pagos a tarjeta que detecta en tu débito. Lo siguiente es confirmar contratos y sumar más formatos de banco.</p>
+      <p>Ya tienes tu ingreso, tus gastos, tu plan de pagos, tu presupuesto semanal y los pagos detectados en tu débito. Ahora puedes confirmar o descartar los compromisos y suscripciones que detecté. Lo siguiente es el APK con notificaciones y más formatos de banco.</p>
     </div>
   </div>`;
 }
@@ -1415,8 +1506,12 @@ function renderCardDetail(card, statement) {
   const isLatest = sts.length && sts[0].id === statement.id;
   const noInterest = sum.noInterest ?? sum.stateBalance;
   const plans = sum.msi.plans.map((p) => ({ ...p, cardLabel: cardLabel(card) }));
-  const recurring = aggregateRecurring(state.statements.filter((s) => s.cardId === card.id));
-  for (const r of recurring) r.cardLabel = cardLabel(card);
+  const recurring = aggregateRecurring(state.statements.filter((s) => s.cardId === card.id))
+    .map((r) => {
+      const key = `credit|${r.keyword}|${r.merchant}|${card.id}`;
+      return { ...r, cardLabel: cardLabel(card), confirmed: state.contractDecisions?.[key]?.status === 'confirmed', dismissed: state.contractDecisions?.[key]?.status === 'dismissed' };
+    })
+    .filter((r) => !r.dismissed);
   const fields = statement.fields || {};
   const parserNote = statement.parserVersion && statement.parserVersion !== PARSER_VERSION
     ? `<div class="banner banner-warn">${icon('info', 17)}<span>Este estado se leyó con una versión anterior del lector. Para aprovechar los datos nuevos (por ejemplo, escenarios de pago, saldo total o crédito disponible), elimina este estado y vuelve a importar el mismo PDF.</span></div>`
@@ -1470,7 +1565,7 @@ function renderCardDetail(card, statement) {
 
 function renderMemoria() {
   const eventsHtml = state.events.length ? state.events.map((ev) => {
-    const ic = ev.type === 'demo_load' ? 'spark' : ev.type === 'correction' || ev.type === 'balance_update' || ev.type === 'balance_clear' ? 'pencil' : ev.type === 'delete_statement' ? 'trash' : ev.type === 'payment_mark' || ev.type === 'payment_undo' ? 'check' : ev.type === 'export' ? 'download' : ev.type === 'backup_restore' || ev.type === 'backup_merge' ? 'archive' : ev.type === 'import' ? 'upload' : 'clock';
+    const ic = ev.type === 'demo_load' ? 'spark' : ev.type === 'correction' || ev.type === 'balance_update' || ev.type === 'balance_clear' ? 'pencil' : ev.type === 'delete_statement' ? 'trash' : ev.type === 'payment_mark' || ev.type === 'payment_undo' || ev.type === 'contract_decision' ? 'check' : ev.type === 'export' ? 'download' : ev.type === 'backup_restore' || ev.type === 'backup_merge' ? 'archive' : ev.type === 'import' ? 'upload' : 'clock';
     return `<div class="event-row"><span class="event-ico">${icon(ic, 17)}</span><div class="event-main"><div class="event-summary">${esc(ev.summary)}</div><div class="event-time">${esc(fmtDateTime(ev.ts))}</div></div></div>`;
   }).join('') : `<div class="empty-note">${icon('info', 18)}<span>Aún no hay eventos. Importa un estado o prueba con datos de ejemplo.</span></div>`;
   const cardsHtml = state.cards.map((c) => {
@@ -1528,8 +1623,8 @@ function renderAjustes() {
     </section>
     <section class="card settings-card">
       <h2 class="card-title">Acerca de Mi Semana</h2>
-      <p>Estás en la <strong>Fase 1B</strong> (versión ${APP_VERSION}). Lee estados de crédito de Nu y BBVA y de débito de BBVA, Banamex y Nu; arma tu situación de deuda, tu plan semanal de pagos, tu caja y tu presupuesto semanal (ingreso − ahorro − plan − compromisos − gastos), y te propone los pagos a tarjeta que detecta en tu débito.</p>
-      <p class="muted">Lo siguiente: confirmación de contratos, más formatos y la IA que entiende tu situación (Fase 4).</p>
+      <p>Estás en la <strong>Fase 1B</strong> (versión ${APP_VERSION}). Lee estados de crédito de Nu y BBVA y de débito de BBVA, Banamex y Nu; arma tu situación de deuda, tu plan semanal de pagos, tu caja y tu presupuesto semanal (ingreso − ahorro − plan − compromisos − gastos), te propone los pagos a tarjeta que detecta en tu débito, te deja confirmar tus contratos y te recuerda los pagos próximos al abrir la app.</p>
+      <p class="muted">Lo siguiente: APK con notificaciones con la app cerrada, más formatos y la IA que entiende tu situación (Fase 4).</p>
       <p class="fineprint fineprint-left">Para instalarla en tu teléfono: en Chrome o Edge, menú ⋮ → <em>Agregar a pantalla de inicio</em> o <em>Instalar app</em>.</p>
       <p class="fineprint fineprint-left">Lector local: ${PARSER_VERSION} · App: ${APP_VERSION} · Sin conexión con bancos.</p>
       <a class="btn btn-soft btn-block" href="./update.html">${icon('download', 18)} Forzar actualización de la app</a>
@@ -1855,11 +1950,11 @@ async function persistParsed({ parsed, pdfHash = null, isDemo = false, correctio
   const last4 = getField({ fields: parsed.fields }, 'last4');
   if (!isDemo && state.appMode === 'demo') {
     await clearAll();
-    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.paymentDismissals = []; state.events = []; state.appMode = 'empty';
+    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.paymentDismissals = []; state.contractDecisions = {}; state.events = []; state.appMode = 'empty';
   }
   if (isDemo) {
     await clearAll();
-    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.paymentDismissals = []; state.events = []; state.appMode = 'empty';
+    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.paymentDismissals = []; state.contractDecisions = {}; state.events = []; state.appMode = 'empty';
   }
   let card = state.cards.find((c) => c.bank === bank.code && (c.last4 || null) === (last4 || null));
   if (!card) {
@@ -1909,7 +2004,7 @@ async function persistDebitParsed({ parsed, pdfHash = null }) {
   const acc = parsed.account || {};
   if (state.appMode === 'demo') {
     await clearAll();
-    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.paymentDismissals = []; state.events = []; state.appMode = 'empty';
+    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.paymentDismissals = []; state.contractDecisions = {}; state.events = []; state.appMode = 'empty';
   }
   const baseId = `acct-${bank.code}-${acc.last4 || 'sin-terminacion'}`;
   let account = state.accounts.find((a) => a.id === baseId) || state.accounts.find((a) => a.bank === bank.code && a.kind === 'debit' && (a.last4 || null) === (acc.last4 || null));
@@ -2021,7 +2116,7 @@ async function exportBackup() {
       app: 'mi-semana', backupVersion: 2, exportedAt: new Date().toISOString(),
       appMode: state.appMode === 'demo' ? 'demo' : 'real',
       cards: state.cards, statements: state.statements, accounts: state.accounts, transactions: state.transactions, events: state.events,
-      savingsRate: state.savingsRate, cardPayments: state.cardPayments, paymentDismissals: state.paymentDismissals,
+      savingsRate: state.savingsRate, cardPayments: state.cardPayments, paymentDismissals: state.paymentDismissals, contractDecisions: state.contractDecisions,
     };
     const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -2071,10 +2166,14 @@ function normalizeBackup(backup) {
       return out;
     });
   const paymentDismissals = (Array.isArray(backup.paymentDismissals) ? backup.paymentDismissals : []).filter((k) => typeof k === 'string').slice(0, 500);
+  const rawContracts = backup.contractDecisions;
+  const contractDecisions = (rawContracts && typeof rawContracts === 'object' && !Array.isArray(rawContracts))
+    ? Object.fromEntries(Object.entries(rawContracts).filter(([k, v]) => typeof k === 'string' && v && ['confirmed', 'dismissed'].includes(v.status)).slice(0, 500).map(([k, v]) => [k, { status: v.status, decidedAt: typeof v.decidedAt === 'string' ? v.decidedAt : null }]))
+    : {};
   const sr = Number(backup.savingsRate);
   const savingsRate = [0, 10, 20, 30].includes(sr) ? sr : null;
   const appMode = backup.appMode === 'demo' ? 'demo' : ((cards.length || accounts.length) ? 'real' : 'empty');
-  return { ok: true, data: { appMode, cards, statements, accounts, transactions, events, cardPayments, paymentDismissals, savingsRate, exportedAt: typeof backup.exportedAt === 'string' ? backup.exportedAt : null } };
+  return { ok: true, data: { appMode, cards, statements, accounts, transactions, events, cardPayments, paymentDismissals, contractDecisions, savingsRate, exportedAt: typeof backup.exportedAt === 'string' ? backup.exportedAt : null } };
 }
 async function onBackupSelected(file) {
   if (!file) return;
@@ -2113,7 +2212,7 @@ async function onBackupSelected(file) {
       showToast('Respaldo fusionado sin duplicar lo que ya tenías.');
     } else {
       showBusy('Restaurando respaldo', 'Reemplazando tus datos actuales…');
-      await replaceAll({ appMode: d.appMode, cards: d.cards, statements: d.statements, accounts: d.accounts, transactions: d.transactions, events: d.events, meta: { savingsRate: d.savingsRate != null ? d.savingsRate : state.savingsRate, cardPayments: d.appMode === 'demo' ? [] : d.cardPayments, paymentDismissals: d.appMode === 'demo' ? [] : d.paymentDismissals } });
+      await replaceAll({ appMode: d.appMode, cards: d.cards, statements: d.statements, accounts: d.accounts, transactions: d.transactions, events: d.events, meta: { savingsRate: d.savingsRate != null ? d.savingsRate : state.savingsRate, cardPayments: d.appMode === 'demo' ? [] : d.cardPayments, paymentDismissals: d.appMode === 'demo' ? [] : d.paymentDismissals, contractDecisions: d.appMode === 'demo' ? {} : d.contractDecisions } });
       if (d.appMode !== 'empty') await addEvent('backup_restore', 'Restauraste un respaldo (reemplazando lo anterior)', { cards: d.cards.length, statements: d.statements.length, accounts: d.accounts.length, transactions: d.transactions.length });
       hideBusy();
       await loadData();
@@ -2194,10 +2293,11 @@ async function deleteStatement(statementId) {
         // Sin tarjetas ni cuentas no hay nada que mostrar: volvemos al inicio y
         // limpiamos la memoria para no dejar eventos huérfanos.
         await clearAll();
-        state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.paymentDismissals = []; state.events = []; state.appMode = 'empty';
+        state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.paymentDismissals = []; state.contractDecisions = {}; state.events = []; state.appMode = 'empty';
         go('#situacion');
         showToast('Estado eliminado. No quedan más datos.');
       } else {
+        await setMeta('contractDecisions', {});
         await addEvent('delete_statement', `Eliminaste un estado de ${bankName(st.bank, st.bankName)}${st.last4 ? ` ••••${st.last4}` : ''} con corte ${fmtDate(getVal(st, 'cutDate'))}`, { statementId: st.id, cardId: st.cardId });
         go('#situacion');
         showToast('Estado eliminado. Quedan tus cuentas de débito.');
@@ -2288,6 +2388,27 @@ async function dismissDetectedPayment(key) {
   showToast('Pago descartado. No se volverá a proponer.');
 }
 
+// Confirmar / descartar un compromiso o suscripción detectado. Es una declaración
+// de la persona: la app no verifica el contrato con el banco. Descartar un
+// compromiso con débito lo saca de fijos; su cargo sigue en los gastos variables.
+async function setContractDecision(key, status, label) {
+  if (!key || !['confirmed', 'dismissed', 'candidate'].includes(status)) return;
+  const next = { ...(state.contractDecisions || {}) };
+  if (status === 'candidate') delete next[key];
+  else next[key] = { status, decidedAt: new Date().toISOString() };
+  state.contractDecisions = next;
+  await setMeta('contractDecisions', state.contractDecisions);
+  const name = label || 'un compromiso';
+  const summary = status === 'confirmed'
+    ? `Confirmaste “${name}” como contrato o suscripción.`
+    : status === 'dismissed'
+      ? `Descartaste “${name}” (no es mío).${key.startsWith('debit|') ? ' Deja de apartarse como fijo; su cargo sigue en tus gastos variables.' : ''}`
+      : `Quitaste la decisión de “${name}”.`;
+  await addEvent('contract_decision', summary, { key, status });
+  render({ keepScroll: true });
+  showToast(status === 'confirmed' ? 'Contrato confirmado.' : status === 'dismissed' ? 'Descartado. Ya no se muestra como compromiso.' : 'Decisión quitada.');
+}
+
 // Saldo actual declarado por la persona (opcional). No es una conexión bancaria:
 // solo se guarda el número que ella ve hoy en su banco, con su fecha, para que
 // la app no presente el saldo al corte como si fuera el de hoy.
@@ -2347,6 +2468,7 @@ async function handleAction(action, el) {
     case 'unmark-card-paid': await unmarkCardPaid(el.getAttribute('data-statement-id')); break;
     case 'apply-detected-payment': await applyDetectedPayment(el.getAttribute('data-key'), el.getAttribute('data-statement-id')); break;
     case 'dismiss-detected-payment': await dismissDetectedPayment(el.getAttribute('data-key')); break;
+    case 'set-contract-decision': await setContractDecision(el.getAttribute('data-key'), el.getAttribute('data-status'), el.getAttribute('data-label')); break;
     default: break;
   }
 }

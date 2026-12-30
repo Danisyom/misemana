@@ -137,6 +137,7 @@ export async function mergeBackup(backup) {
   const savingsRate = await getMeta('savingsRate', 0);
   const currentPayments = await getMeta('cardPayments', []);
   const currentDismissals = await getMeta('paymentDismissals', []);
+  const currentContracts = await getMeta('contractDecisions', {});
   const current = { cards: [...cards], statements: [...statements], events: [...events], accounts: [...accounts], transactions: [...transactions] };
   const cardIdMap = new Map();
   const cardIdByKey = (bank, last4) => `${bank}|${last4 || 'sin-terminacion'}`;
@@ -224,6 +225,17 @@ export async function mergeBackup(backup) {
   }
   const mergedPayments = [...paymentsByStatement.values()].filter((p) => current.statements.some((s) => s.id === p.statementId));
   const mergedDismissals = [...new Set([...(Array.isArray(currentDismissals) ? currentDismissals : []), ...(Array.isArray(backup.paymentDismissals) ? backup.paymentDismissals : [])].filter((k) => typeof k === 'string'))].slice(0, 500);
+  // Decisiones de contratos: se unen por clave; si ambos lados tienen la misma, gana la más reciente.
+  const contractsByKey = new Map();
+  for (const src of [currentContracts, backup.contractDecisions]) {
+    if (!src || typeof src !== 'object' || Array.isArray(src)) continue;
+    for (const [k, v] of Object.entries(src)) {
+      if (typeof k !== 'string' || !v || !['confirmed', 'dismissed'].includes(v.status)) continue;
+      const prev = contractsByKey.get(k);
+      if (!prev || String(v.decidedAt || '') >= String(prev.decidedAt || '')) contractsByKey.set(k, { status: v.status, decidedAt: v.decidedAt || null });
+    }
+  }
+  const mergedContracts = Object.fromEntries([...contractsByKey.entries()].slice(0, 500));
   await replaceAll({
     appMode: 'real',
     cards: current.cards,
@@ -231,7 +243,7 @@ export async function mergeBackup(backup) {
     events: current.events,
     accounts: current.accounts,
     transactions: current.transactions,
-    meta: { savingsRate, cardPayments: mergedPayments, paymentDismissals: mergedDismissals },
+    meta: { savingsRate, cardPayments: mergedPayments, paymentDismissals: mergedDismissals, contractDecisions: mergedContracts },
   });
   return { addedCards, addedStatements, addedEvents, addedAccounts, addedTransactions };
 }

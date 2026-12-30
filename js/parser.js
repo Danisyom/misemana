@@ -1533,7 +1533,12 @@ export function detectDebitCommitments(transactions, windowStart = null, windowE
     if (t.subcategory === 'seguro' && DEBIT_COMMITMENT_INSURANCE.test(desc)) matched = true;
     else if (t.subcategory === 'servicios' && DEBIT_COMMITMENT_SERVICES.test(desc)) matched = true;
     if (!matched) continue;
-    items.push({ label: commitmentLabelFor(t.description), description: t.description, amount: round2(Math.abs(t.amount)), date: t.date, bank: t.bank || null, last4: t.last4 || null, source: 'debito' });
+    const label = commitmentLabelFor(t.description);
+    items.push({
+      key: `debit|${label}|${t.bank || 'banco'}|${t.last4 || 'sin-terminacion'}`,
+      label, description: t.description, amount: round2(Math.abs(t.amount)), date: t.date,
+      bank: t.bank || null, last4: t.last4 || null, source: 'debito',
+    });
   }
   return { total: round2(items.reduce((s, x) => s + x.amount, 0)), count: items.length, items };
 }
@@ -1545,12 +1550,21 @@ export function detectDebitCommitments(transactions, windowStart = null, windowE
  * Los compromisos de débito detectados se sacan de los gastos variables para no contarlos dos veces.
  * Sin ingreso recurrente no se inventa presupuesto (hasIncome=false, weeks=[]).
  */
-export function buildWeeklyBudget({ plan, cashflow, savingsRate = 0, goal = 'current', todayISO = null } = {}) {
+export function buildWeeklyBudget({ plan, cashflow, savingsRate = 0, goal = 'current', todayISO = null, excludedCommitments = [] } = {}) {
   const rate = [0, 10, 20, 30].includes(Number(savingsRate)) ? Number(savingsRate) : 0;
   const g = plan?.goals?.[goal] || plan?.goals?.current || { total: 0, weeks: 0, schedule: [] };
   const cf = cashflow || {};
   const hasIncome = !!(cf.income && cf.income.amount > 0);
-  const commitments = detectDebitCommitments(cf.transactions || [], cf.windowStart || null, cf.windowEnd || null);
+  const allCommitments = detectDebitCommitments(cf.transactions || [], cf.windowStart || null, cf.windowEnd || null);
+  // Compromisos que la persona descartó (“no es mío”): dejan de apartarse como fijos,
+  // pero su cargo sigue dentro de los gastos variables (no desaparece de la caja).
+  const excluded = new Set((excludedCommitments || []).filter((k) => typeof k === 'string'));
+  const keptItems = allCommitments.items.filter((it) => !excluded.has(it.key));
+  const commitments = {
+    total: round2(keptItems.reduce((s, x) => s + x.amount, 0)),
+    count: keptItems.length,
+    items: keptItems,
+  };
   const spendingTotal = cf.spending?.total ?? 0;
   const variableTotal = round2(Math.max(0, spendingTotal - commitments.total));
   // La ventana de caja son 30 días: paso a promedio semanal.
