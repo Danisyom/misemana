@@ -6,7 +6,7 @@ import {
   parseStatementText, summarizeStatement, aggregateRecurring, computeIssues,
   getField, formatSpanishDate, msiSummary, parseAmount, parseDate,
   PARSER_VERSION, buildPaymentPlan, detectStatementKind, parseDebitStatementText,
-  analyzeDebitActivity, DEBIT_CATEGORY_LABELS, buildWeeklyBudget,
+  analyzeDebitActivity, DEBIT_CATEGORY_LABELS, buildWeeklyBudget, applyPaidCards,
 } from './parser.js';
 import { buildDemoText, localISO } from './demo.js';
 import {
@@ -15,7 +15,7 @@ import {
 import { extractPdfText, isPasswordError } from './pdf-text.js';
 
 const PHASE = 'Fase 1B';
-const APP_VERSION = '0.5.0';
+const APP_VERSION = '0.6.0';
 const MONTHS_SHORT = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 
@@ -129,6 +129,29 @@ function fmtDateTime(iso) {
   return `${d.getDate()} ${MONTHS_SHORT[d.getMonth()]} ${d.getFullYear()} · ${hh}:${mm}`;
 }
 function plural(n, one, many) { return `${n} ${n === 1 ? one : many}`; }
+// Qué tan viejo es un dato: nunca presentamos un saldo al corte como si fuera de hoy.
+const STALE_DAYS = 7;
+function daysBetweenISO(fromISO, toISO = todayISO()) {
+  const a = parseISODate(fromISO);
+  const b = parseISODate(toISO);
+  if (!a || !b) return null;
+  return Math.round((b.getTime() - a.getTime()) / 86400000);
+}
+function ageLabel(iso, toISO = todayISO()) {
+  const n = daysBetweenISO(iso, toISO);
+  if (n == null) return '';
+  if (n < 0) return `en ${plural(Math.abs(n), 'día', 'días')}`;
+  if (n === 0) return 'hoy';
+  return `hace ${plural(n, 'día', 'días')}`;
+}
+function freshnessOf(iso, toISO = todayISO()) {
+  const days = daysBetweenISO(iso, toISO);
+  return { iso, days, age: ageLabel(iso, toISO), stale: days != null && days > STALE_DAYS };
+}
+function latestISO(list) {
+  const clean = (list || []).filter((x) => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x)).sort();
+  return clean.length ? clean[clean.length - 1] : null;
+}
 function daysLabel(sum) {
   if (sum.daysToDue == null) return { text: 'Sin fecha en el estado', cls: 'sin-fecha' };
   const n = sum.daysToDue;
@@ -168,6 +191,13 @@ function tag(method) {
   const [label, cls, title] = map[method] || map.inferido;
   return `<span class="tag ${cls}" title="${esc(title)}">${esc(label)}</span>`;
 }
+function freshnessCard({ stale = false, title, body, action = true }) {
+  return `<section class="card freshness-card${stale ? ' is-stale' : ''}">
+    <div class="freshness-head">${icon(stale ? 'alert' : 'clock', 18)}<strong>${title}</strong></div>
+    <div class="freshness-body">${body}</div>
+    ${action ? `<button type="button" class="btn btn-small btn-soft freshness-cta" data-action="import-pdf">${icon('upload', 15)} Importar estado nuevo</button>` : ''}
+  </section>`;
+}
 function valueOf(field) {
   if (field == null) return null;
   return typeof field === 'object' && 'value' in field ? field.value : field;
@@ -189,6 +219,7 @@ const state = {
   statements: [],
   accounts: [],
   transactions: [],
+  cardPayments: [],
   events: [],
   route: { tab: 'situacion' },
   pending: null,
@@ -291,6 +322,52 @@ function passwordModal({ retry = false }) {
     input.focus();
   });
 }
+function balanceModal({ account, existing = false }) {
+  return new Promise((resolve) => {
+    const cutTxt = account.cutDate ? `del ${fmtDate(account.cutDate)} (${ageLabel(account.cutDate)})` : 'de tu estado';
+    const prefill = existing && Number.isFinite(account.currentBalance) ? String(account.currentBalance) : '';
+    const dlg = modalBase(`
+      <form class="modal-card" id="balanceForm" novalidate>
+        <h2 class="modal-title">${existing ? 'Cambiar saldo actual' : 'Actualizar saldo de hoy'}</h2>
+        <div class="modal-body">
+          <p><strong>${esc(accountLabel(account))}</strong>${account.product ? ` · ${esc(account.product)}` : ''}</p>
+          <p>Escribe el saldo que ves <strong>hoy</strong> en la app o el sitio de tu banco. Se guarda en tu teléfono con la fecha de hoy y se muestra como <strong>“saldo actual” (según ti)</strong>.</p>
+          <p class="muted">No es una conexión con el banco y no cambia tus movimientos, tu presupuesto ni tu plan. El saldo al corte ${cutTxt} fue ${fmtMoney(account.closingBalance)} y se conserva como referencia.</p>
+          <label class="input-label" for="currentBalanceInput">Saldo actual en tu cuenta</label>
+          <input class="input" id="currentBalanceInput" name="currentBalance" type="number" inputmode="decimal" step="0.01" min="0" placeholder="0.00" value="${esc(prefill)}" autocomplete="off" required>
+          <p class="form-error" id="balanceError" hidden></p>
+        </div>
+        <div class="modal-actions">
+          <button type="submit" class="btn btn-primary">Guardar saldo</button>
+          ${existing ? '<button type="button" class="btn btn-secondary" id="balanceClear">Quitar saldo actual</button>' : ''}
+          <button type="button" class="btn btn-secondary" id="balanceCancel">Cancelar</button>
+        </div>
+      </form>`);
+    let done = false;
+    const finish = (v) => { if (done) return; done = true; closeModal(); resolve(v); };
+    const form = dlg.querySelector('#balanceForm');
+    const input = dlg.querySelector('#currentBalanceInput');
+    const err = dlg.querySelector('#balanceError');
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const raw = String(input.value || '').trim();
+      const n = Number(raw);
+      if (raw === '' || !Number.isFinite(n) || n < 0) {
+        err.textContent = 'Escribe un saldo válido, mayor o igual a 0.';
+        err.hidden = false;
+        input.focus();
+        return;
+      }
+      finish({ action: 'save', amount: Math.round(n * 100) / 100 });
+    });
+    const clearBtn = dlg.querySelector('#balanceClear');
+    if (clearBtn) clearBtn.addEventListener('click', () => finish({ action: 'clear' }));
+    dlg.querySelector('#balanceCancel').addEventListener('click', () => finish(null));
+    dlg.oncancel = (e) => { e.preventDefault(); finish(null); };
+    dlg.onclick = (e) => { if (e.target === dlg) finish(null); };
+    input.focus();
+  });
+}
 function formModal({ title, intro = '', fieldsHtml, confirmLabel = 'Guardar', cancelLabel = 'Cancelar', danger = false, validate }) {
   return new Promise((resolve) => {
     const dlg = modalBase(`
@@ -364,6 +441,10 @@ async function loadData() {
   state.events = data.events || [];
   const savedRate = Number(await getMeta('savingsRate', 0));
   state.savingsRate = [0, 10, 20, 30].includes(savedRate) ? savedRate : 0;
+  const savedPayments = await getMeta('cardPayments', []);
+  const validStatementIds = new Set(state.statements.map((s) => s.id));
+  state.cardPayments = (Array.isArray(savedPayments) ? savedPayments : [])
+    .filter((p) => p && typeof p === 'object' && typeof p.statementId === 'string' && validStatementIds.has(p.statementId));
 }
 async function addEvent(type, summary, detail = {}) {
   const ev = { id: uid('ev'), ts: new Date().toISOString(), type, summary, detail };
@@ -397,7 +478,7 @@ function allPlans(entries) {
 }
 function currentPlan(entries = latestEntries()) {
   const sts = entries.map(({ card, statement }) => ({ ...statement, label: cardLabel(card) }));
-  return buildPaymentPlan(sts, todayISO());
+  return applyPaidCards(buildPaymentPlan(sts, todayISO()), state.cardPayments);
 }
 
 // ---------- Formularios de estado ----------
@@ -727,6 +808,15 @@ function renderHome() {
   const ivaTotal = ivaValues.length ? ivaValues.reduce((a, b) => a + b, 0) : null;
   const sourceBits = entries.map((e) => `${cardLabel(e.card)} (corte ${fmtDate(e.sum.cutDate)})`).join(' · ');
   const plans = allPlans(entries);
+  const creditLatest = latestISO(entries.map((e) => e.sum.cutDate));
+  const creditFresh = freshnessOf(creditLatest);
+  const cfHome = state.accounts.length ? analyzeDebitActivity(state.transactions || [], state.accounts || [], { todayISO: todayISO() }) : null;
+  const debitEnd = cfHome?.windowEnd || null;
+  const debitFresh = debitEnd ? freshnessOf(debitEnd) : null;
+  const homeStale = !!creditFresh.stale || !!(debitFresh && debitFresh.stale);
+  const freshBits = [];
+  if (creditLatest) freshBits.push(`Tarjetas: cortes hasta el ${fmtDate(creditLatest)} (${creditFresh.age})`);
+  if (debitEnd) freshBits.push(`Débito: movimientos hasta el ${fmtDate(debitEnd)} (${debitFresh.age})`);
   const recurring = aggregateRecurring(state.statements);
   // etiquetar recurrente con la tarjeta
   for (const r of recurring) {
@@ -742,16 +832,21 @@ function renderHome() {
   for (const e of entries) {
     if (e.statement.issues?.length) issues.push({ card: e.card, statement: e.statement, issues: e.statement.issues });
   }
+  const paidMap = new Map(state.cardPayments.map((p) => [p.statementId, p]));
   const dueCards = entries.map(({ card, statement, sum }) => {
     const dl = daysLabel(sum);
+    const payment = paidMap.get(statement.id);
     const noInterest = sum.noInterest ?? sum.stateBalance;
-    const pastNote = sum.dueStatus === 'pasada'
-      ? `<div class="inline-warning">${icon('info', 16)}<span>Según este estado, la fecha límite ya pasó. La app aún no sabe si lo pagaste; lo veremos al conciliar pagos cuando leamos tu estado de débito.</span></div>`
-      : '';
+    const pastNote = payment
+      ? `<div class="paid-note">${icon('check', 16)}<span>Marcaste este periodo como pagado${payment.paidAt ? ` el ${fmtDate(payment.paidAt)}` : ''}. El estado sigue mostrando el saldo al corte; el siguiente estado confirmará el pago.</span></div>`
+      : (sum.dueStatus === 'pasada'
+        ? `<div class="inline-warning">${icon('info', 16)}<span>Según este estado, la fecha límite ya pasó. La app aún no sabe si lo pagaste: todavía no concilia pagos con tarjeta. Si ya pagaste, márcalo en Plan o importa un estado más reciente.</span></div>`
+        : '');
+    const statusPill = payment ? `<span class="status-pill status-pagada">Pagado</span>` : `<span class="status-pill status-${dl.cls}">${esc(dl.text)}</span>`;
     return `<article class="card pay-card">
       <div class="pay-head">
-        <div class="card-id">${bankMark(card.bank)}<div><strong>${esc(cardLabel(card))}</strong><span>Estado de crédito · corte ${fmtDate(sum.cutDate)}</span></div></div>
-        <span class="status-pill status-${dl.cls}">${esc(dl.text)}</span>
+        <div class="card-id">${bankMark(card.bank)}<div><strong>${esc(cardLabel(card))}</strong><span>Estado de crédito · corte ${fmtDate(sum.cutDate)} (${esc(ageLabel(sum.cutDate))})</span></div></div>
+        ${statusPill}
       </div>
       <div class="pay-main">
         <div class="pay-date-block">
@@ -798,10 +893,14 @@ function renderHome() {
       ${planCur.weeks ? `<div class="plan-teaser-goal"><div class="plan-teaser-row"><span>Al corriente</span><strong>${fmtMoney(planCur.schedule[0].amount)} esta semana</strong></div><p class="plan-teaser-sub">${fmtMoney(planCur.total)} en ${plural(planCur.weeks, 'pago', 'pagos')} · antes de cada fecha límite</p></div>` : ''}
       ${planNo.weeks ? `<div class="plan-teaser-goal"><div class="plan-teaser-row"><span>Sin intereses</span><strong>${fmtMoney(planNo.schedule[0].amount)} esta semana</strong></div><p class="plan-teaser-sub">${fmtMoney(planNo.total)} en ${plural(planNo.weeks, 'pago', 'pagos')} · cubre compras regulares y MSI</p></div>` : ''}
     </section>`;
+  } else if (plan.paidCount > 0 && plan.paidCount === plan.cards.length) {
+    planTeaser = `<section class="card plan-teaser">
+      <div class="plan-teaser-head"><h3>Tu plan de pagos</h3><a class="text-link" href="#plan" data-nav="#plan">Ver plan ${icon('chevronRight', 16)}</a></div>
+      <p class="plan-teaser-sub">Marcaste como pagadas ${plural(plan.paidCount, 'tarjeta', 'tarjetas')} de este periodo. No te queda pago pendiente en el plan.</p>
+    </section>`;
   }
   let budgetTeaser = '';
-  if (state.accounts.length) {
-    const cfHome = analyzeDebitActivity(state.transactions || [], state.accounts || [], { todayISO: todayISO() });
+  if (cfHome) {
     const goalHome = state.planGoal === 'noInterest' ? 'noInterest' : 'current';
     const budgetHome = buildWeeklyBudget({ plan, cashflow: cfHome, savingsRate: state.savingsRate, goal: goalHome, todayISO: todayISO() });
     if (budgetHome.hasIncome && budgetHome.weeks.length) {
@@ -826,9 +925,14 @@ function renderHome() {
       <h1 class="page-title">Tu deuda,<br><em>en claro.</em></h1>
       <p class="page-sub">Según ${esc(sourceBits)}</p>
     </div>
+    ${freshnessCard({
+      stale: homeStale,
+      title: 'Qué tan al día está tu información',
+      body: `<p>${esc(freshBits.join(' · '))}. Hoy es ${fmtDate(todayISO())}.</p><p class="muted">La app no se conecta a tu banco: no es tiempo real. ${homeStale ? 'Lo que pasó después de esas fechas no está incluido, así que tu deuda, gastos y plan pueden cambiar.' : 'Lo que pasó después de esas fechas no está incluido.'}</p>`,
+    })}
     <section class="hero-card">
       <div class="hero-glow" aria-hidden="true"></div>
-      <div class="hero-top"><span class="hero-label">Deuda total estimada</span><span class="hero-chip">${incomplete ? 'Estimado parcial' : 'Calculado'}</span></div>
+      <div class="hero-top"><span class="hero-label">Deuda estimada al corte</span><span class="hero-chip">${incomplete ? 'Estimado parcial' : 'Calculado'}</span></div>
       <div class="hero-amount">${hasAnyDebt ? fmtMoney(knownDebt) : '—'}</div>
       <div class="hero-breakdown">
         <div><span>Saldo de tus estados</span><strong>${anyBalance ? fmtMoney(totalBalance) : '—'}</strong></div>
@@ -853,7 +957,7 @@ function renderHome() {
     ${issuesBlock}
     <div class="phase-footer card">
       <div class="eyebrow">${PHASE} · siguiente paso</div>
-      <p>Ya tienes plan, caja y presupuesto semanal. En lo que sigue de la Fase 1B llegan la confirmación de contratos, la conciliación fina de pagos y más formatos de banco.</p>
+      <p>Ya tienes plan, caja y presupuesto semanal, con las fechas de tus estados a la vista. Siguen la conciliación de pagos con tarjeta, la confirmación de contratos y más formatos de banco.</p>
     </div>`;
 }
 
@@ -894,9 +998,9 @@ function renderWeeklyBudgetCard(budget) {
       <div class="budget-lines">
         <div class="budget-line"><span>Ingreso</span><strong>+${fmtMoney(w.income)}</strong></div>
         <div class="budget-line"><span>Ahorro (${budget.savingsRate}%)</span><strong>${w.savings > 0 ? `−${fmtMoney(w.savings)}` : fmtMoney(0)}</strong></div>
-        <div class="budget-line"><span>Plan de tarjetas · ${planName}</span><strong>−${fmtMoney(w.cardPayment)}</strong></div>
-        <div class="budget-line"><span>Compromisos con débito</span><strong>−${fmtMoney(w.commitments)}</strong></div>
-        <div class="budget-line"><span>Gastos variables estimados</span><strong>−${fmtMoney(w.variableSpending)}</strong></div>
+        <div class="budget-line"><span>Plan de tarjetas · ${planName}</span><strong>${w.cardPayment > 0 ? `−${fmtMoney(w.cardPayment)}` : fmtMoney(0)}</strong></div>
+        <div class="budget-line"><span>Compromisos con débito</span><strong>${w.commitments > 0 ? `−${fmtMoney(w.commitments)}` : fmtMoney(0)}</strong></div>
+        <div class="budget-line"><span>Gastos variables estimados</span><strong>${w.variableSpending > 0 ? `−${fmtMoney(w.variableSpending)}` : fmtMoney(0)}</strong></div>
         <div class="budget-line budget-line-total"><span>Disponible</span><strong class="${w.available < 0 ? 'is-negative' : ''}">${fmtSigned(w.available)}</strong></div>
       </div>
     </div>`).join('');
@@ -914,7 +1018,7 @@ function renderWeeklyBudgetCard(budget) {
       ${savingsHtml}
       <div class="budget-weeks">${weeksHtml}</div>
       ${warning}
-      <p class="budget-note">${icon('info', 15)}<span>Es una estimación, no tu saldo bancario: el ingreso es el promedio de tus depósitos recurrentes; los gastos variables son tu gasto con débito/efectivo de los últimos 30 días sin los compromisos fijos; los compromisos se prorratean por semana (7/30). El plan de tarjetas sale de tus últimos estados de crédito y no registra pagos ya hechos.</span></p>
+      <p class="budget-note">${icon('info', 15)}<span>${budget.windowEnd ? `Datos de tus estados hasta el ${fmtDate(budget.windowEnd)} (${ageLabel(budget.windowEnd)}). ` : ''}Es una estimación, no tu saldo bancario: el ingreso es el promedio de tus depósitos recurrentes; los gastos variables son tu gasto con débito/efectivo de los últimos 30 días sin los compromisos fijos; los compromisos se prorratean por semana (7/30). El plan de tarjetas sale de tus últimos estados de crédito y no registra pagos ya hechos.</span></p>
       <a class="text-link budget-plan-link" href="#plan" data-nav="#plan">Cambiar meta de pago en Plan ${icon('chevronRight', 16)}</a>
     </section>`;
 }
@@ -979,6 +1083,8 @@ function renderCaja() {
   const goalKey = state.planGoal === 'noInterest' ? 'noInterest' : 'current';
   const budget = buildWeeklyBudget({ plan, cashflow: cf, savingsRate: state.savingsRate, goal: goalKey, todayISO: todayISO() });
   const windowLabel = cf.windowStart && cf.windowEnd ? `${fmtDate(cf.windowStart)} – ${fmtDate(cf.windowEnd)}` : 'sin movimientos';
+  const dataEnd = cf.windowEnd || latestISO(accounts.map((a) => a.cutDate));
+  const dataFresh = freshnessOf(dataEnd);
   if (!accounts.length) {
     return `<div class="page-heading">
         <p class="eyebrow">Tu caja · ${PHASE}</p>
@@ -992,7 +1098,7 @@ function renderCaja() {
   const inc = cf.income;
   const incomeMain = inc ? fmtMoney(inc.amount) : 'No detectado';
   const incomeNote = inc
-    ? `${inc.groups.map((g) => `${esc(g.label)}: ${fmtMoney(g.amount)} por semana en ${plural(g.weeks, 'semana', 'semanas')}`).join(' · ')}. Rango ${fmtMoney(inc.low)}–${fmtMoney(inc.high)}; último depósito ${fmtDate(inc.lastDate)}. Solo cuento depósitos con patrón recurrente; si no lo hay, no invento ingreso.`
+    ? `${inc.groups.map((g) => `${esc(g.label)}: ${fmtMoney(g.amount)} por semana en ${plural(g.weeks, 'semana', 'semanas')}`).join(' · ')}. Rango ${fmtMoney(inc.low)}–${fmtMoney(inc.high)}; último depósito ${fmtDate(inc.lastDate)} (${ageLabel(inc.lastDate)}). Solo cuento depósitos con patrón recurrente; si no lo hay, no invento ingreso.`
     : 'No detecté un ingreso recurrente (varias semanas con depósitos similares). No inventamos presupuesto: hace falta más de un estado de débito o un patrón más claro.';
   const bullets = [];
   if (inc) bullets.push(`${icon('wallet', 16)}<span>Tu ingreso fijo semanal es <strong>${fmtMoney(inc.amount)}</strong> (${inc.groups.map((g) => esc(g.label)).join(', ')}). Lo detecté en <strong>${plural(inc.weeks, 'semana', 'semanas')}</strong>; el rango fue ${fmtMoney(inc.low)}–${fmtMoney(inc.high)}.</span>`);
@@ -1007,7 +1113,7 @@ function renderCaja() {
   if (cf.otherTransfersOut.total > 0) bullets.push(`${icon('calendar', 16)}<span>Enviaste <strong>${fmtMoney(cf.otherTransfersOut.total)}</strong> a terceros en ${plural(cf.otherTransfersOut.count, 'transferencia', 'transferencias')}. Puede ser un pago a familia o a otra cuenta; no lo mezclo con tus gastos de consumo.</span>`);
   if (cf.otherIncome > 0) bullets.push(`${icon('info', 16)}<span>Recibiste <strong>${fmtMoney(cf.otherIncome)}</strong> en otras transferencias o ingresos (${plural(cf.otherIncomeCount, 'movimiento', 'movimientos')}). No los tomo como ingreso fijo.</span>`);
   const stats = `<div class="stat-grid">
-      <div class="stat-card"><span class="mini-label">Gastos débito/efectivo</span><strong>${fmtMoney(cf.spending.total)}</strong><span class="stat-sub">${plural(cf.spending.count, 'movimiento', 'movimientos')} en 30 días</span></div>
+      <div class="stat-card"><span class="mini-label">Gastos débito/efectivo</span><strong>${fmtMoney(cf.spending.total)}</strong><span class="stat-sub">${plural(cf.spending.count, 'movimiento', 'movimientos')} · 30 días al ${cf.windowEnd ? fmtDate(cf.windowEnd, { year: false }) : '—'}</span></div>
       <div class="stat-card"><span class="mini-label">Pagos a tarjetas</span><strong>${fmtMoney(cf.cardPayments.total)}</strong><span class="stat-sub">${cf.cardPayments.count ? plural(cf.cardPayments.count, 'pago detectado', 'pagos detectados') : 'Sin pagos detectados'}</span></div>
       <div class="stat-card"><span class="mini-label">Entre tus cuentas</span><strong>${fmtMoney(cf.internalTransfers.total)}</strong><span class="stat-sub">${cf.internalTransfers.count ? 'No cuenta como gasto' : 'Sin transferencias internas'}</span></div>
     </div>`;
@@ -1023,14 +1129,31 @@ function renderCaja() {
         <div class="tx-main"><span class="tx-date">${fmtDate(t.date, { year: false })}</span><strong>${esc(t.description)}</strong><em>${esc(DEBIT_CATEGORY_LABELS[t.category] || 'Movimiento')}${t.internal ? ' · entre tus cuentas' : ''}${t.subcategory && t.category === 'purchase' && t.subcategory !== 'otros' ? ` · ${esc(CASH_CAT_LABELS[t.subcategory] || t.subcategory)}` : ''}</em></div>
         <span class="tx-amount ${t.amount < 0 ? 'is-out' : 'is-in'}">${t.amount < 0 ? '−' : '+'}${fmtMoney(Math.abs(t.amount))}</span>
       </div>`).join('');
+    const cutAge = ageLabel(a.cutDate);
+    const manualValid = Number.isFinite(a.currentBalance) && !!a.currentBalanceAt;
+    const manualNewest = manualValid && String(a.currentBalanceAt) >= String(a.cutDate || '');
+    const manualAge = manualValid ? ageLabel(a.currentBalanceAt) : '';
+    const figure = manualNewest
+      ? `<div class="account-figures is-current"><strong>${fmtMoney(a.currentBalance)}</strong><span>saldo actual · ${esc(manualAge)}</span><em>al corte ${fmtDate(a.cutDate, { year: false })}: ${fmtMoney(a.closingBalance)}</em></div>`
+      : `<div class="account-figures"><strong>${fmtMoney(a.closingBalance)}</strong><span>saldo al corte</span><em>${fmtDate(a.cutDate, { year: false })} · ${esc(cutAge)}${manualValid ? ` · según ti ${fmtDate(a.currentBalanceAt, { year: false })}: ${fmtMoney(a.currentBalance)}` : ''}</em></div>`;
+    const editor = `<div class="balance-editor">
+        <div>
+          <span class="mini-label">Saldo actual (según ti)</span>
+          <strong>${manualValid ? fmtMoney(a.currentBalance) : 'Sin actualizar'}</strong>
+          <em>${manualValid ? `${fmtDate(a.currentBalanceAt)} · ${esc(manualAge)} · ${manualNewest ? 'el saldo que ves en tu banco' : 'anterior al corte'}` : `Al corte del ${fmtDate(a.cutDate)}: ${fmtMoney(a.closingBalance)} (${esc(cutAge)})`}</em>
+        </div>
+        <button type="button" class="btn btn-small btn-soft" data-action="edit-current-balance" data-account-id="${esc(a.id)}">${manualValid ? 'Cambiar saldo' : 'Actualizar saldo de hoy'}</button>
+      </div>
+      <p class="fineprint fineprint-left balance-hint">Es tu referencia, no una conexión con el banco: no cambia tus movimientos, tu presupuesto ni tu plan. El saldo al corte del ${fmtDate(a.cutDate)} fue ${fmtMoney(a.closingBalance)} (${esc(cutAge)}).</p>`;
     return `<details class="card account-card">
       <summary class="account-summary">
         ${bankMark(a.bank)}
-        <div class="account-main"><strong>${esc(accountLabel(a))}</strong><span>${esc(a.product || 'Cuenta de débito')} · corte ${fmtDate(a.cutDate)}</span></div>
-        <div class="account-figures"><strong>${fmtMoney(a.closingBalance)}</strong><span>saldo final</span></div>
+        <div class="account-main"><strong>${esc(accountLabel(a))}</strong><span>${esc(a.product || 'Cuenta de débito')} · corte ${fmtDate(a.cutDate)} (${esc(cutAge)})</span></div>
+        ${figure}
         ${icon('chevronRight', 16)}
       </summary>
       <div class="account-body">
+        ${editor}
         <div class="account-meta">
           <div><span>Periodo</span><strong>${fmtDate(a.periodStart, { year: false })} – ${fmtDate(a.periodEnd)}</strong></div>
           <div><span>Movimientos</span><strong>${atxs.length}</strong></div>
@@ -1047,6 +1170,11 @@ function renderCaja() {
       <h1 class="page-title">Tu dinero,<br><em>en claro.</em></h1>
       <p class="page-sub">Con tus estados de débito · ${esc(windowLabel)}</p>
     </div>
+    ${dataEnd ? freshnessCard({
+      stale: dataFresh.stale,
+      title: `Datos hasta el ${fmtDate(dataEnd)} · ${esc(dataFresh.age)}`,
+      body: `<p>Hoy es ${fmtDate(todayISO())}. La app lee tus estados y no se conecta a tu banco: los movimientos, gastos e ingreso posteriores al ${fmtDate(dataEnd)} no están incluidos. Los saldos de cada cuenta son al día de corte, no de hoy; puedes actualizarlos tú más abajo.</p>`,
+    }) : ''}
     <section class="hero-card">
       <div class="hero-glow" aria-hidden="true"></div>
       <div class="hero-top"><span class="hero-label">Ingreso semanal detectado</span><span class="hero-chip">${inc ? 'Calculado' : 'No detectado'}</span></div>
@@ -1062,7 +1190,7 @@ function renderCaja() {
     <div class="section-head"><h2 class="section-title">Lo que debes saber</h2><span class="section-count">De tu caja</span></div>
     <section class="card insight-card">
       <ul class="insight-list">${bullets.map((b) => `<li>${b}</li>`).join('')}</ul>
-      <p class="scenario-note">Ventana de análisis: últimos 30 días hasta tu movimiento más reciente (${esc(windowLabel)}). Es lo que muestran tus estados; no es tu saldo bancario en tiempo real.</p>
+      <p class="scenario-note">Ventana de análisis: últimos 30 días hasta tu movimiento más reciente (${esc(windowLabel)}; datos ${esc(ageLabel(cf.windowEnd))}). Es lo que muestran tus estados; no es tu saldo bancario en tiempo real.</p>
     </section>
     <div class="section-head"><h2 class="section-title">En qué se fue tu débito</h2><span class="section-count">Categorías automáticas</span></div>
     <section class="card cash-cat-card">
@@ -1072,10 +1200,11 @@ function renderCaja() {
     </section>
     ${renderCommitmentsSection(budget)}
     <div class="section-head"><h2 class="section-title">Tus cuentas de débito</h2><span class="section-count">${plural(accounts.length, 'cuenta', 'cuentas')}</span></div>
+    <p class="fineprint fineprint-left section-hint">Los saldos de cada cuenta son al día de corte de su estado, no los de hoy. Ábrela y toca <strong>“Actualizar saldo de hoy”</strong> para poner el que ves en tu banco; se guarda con la fecha de hoy y no cambia tus movimientos.</p>
     ${accountsHtml}
     <div class="phase-footer card">
       <div class="eyebrow">${PHASE} · siguiente paso</div>
-      <p>Ya tienes tu ingreso, tus gastos, tu plan de pagos y tu presupuesto semanal. Lo siguiente es confirmar contratos, conciliar los pagos a tarjetas y sumar más formatos de banco.</p>
+      <p>Ya tienes tu ingreso, tus gastos, tu plan de pagos y tu presupuesto semanal, con las fechas de tus estados a la vista y tu saldo actual opcional. Lo siguiente es conciliar los pagos a tarjetas, confirmar contratos y sumar más formatos de banco.</p>
     </div>
   </div>`;
 }
@@ -1092,8 +1221,12 @@ function renderPlan() {
       <button type="button" class="btn btn-primary btn-block" data-action="import-pdf" style="margin-top:12px">${icon('upload', 18)} Importar estado de cuenta (PDF)</button>`;
   }
   const plan = currentPlan(entries);
+  const payMap = new Map(state.cardPayments.map((p) => [p.statementId, p]));
+  const allPaid = plan.cards.length > 0 && plan.cards.every((c) => c.paid);
   const goalKey = state.planGoal === 'noInterest' ? 'noInterest' : 'current';
   const goal = plan.goals[goalKey];
+  const planLatest = latestISO(plan.cards.map((c) => c.cutDate));
+  const planFresh = freshnessOf(planLatest);
   const names = { current: 'Al corriente', noInterest: 'Sin intereses' };
   const descriptions = {
     current: 'Cubre lo mínimo que pide tu estado para no caer en mora: el pago mínimo y la mensualidad de tus compras a meses (cuando el estado los separa, como BBVA).',
@@ -1112,7 +1245,12 @@ function renderPlan() {
         <div class="week-main"><strong>Semana ${w.index}${w.index === 1 ? ' · esta semana' : ''}</strong><span>${fmtDate(w.startISO, { year: false })} – ${fmtDate(w.endISO)}</span></div>
         <div class="week-amount"><strong>${fmtMoney(w.amount)}</strong><span>Acumulado ${fmtMoney(w.cumulative)}</span></div>
       </li>`).join('')}</ol>
-      <p class="scenario-note">${goal.cardCount > 1 ? `Suma de ${plural(goal.cardCount, 'tarjeta', 'tarjetas')}. ` : ''}Reparto parejo entre las semanas que quedan hasta cada fecha límite. Es una propuesta: puedes pagar más o menos.</p>
+      <p class="scenario-note">${plan.paidCount ? `No incluye ${plural(plan.paidCount, 'tarjeta que marcaste como pagada', 'tarjetas que marcaste como pagadas')}. ` : ''}${goal.cardCount > 1 ? `Suma de ${plural(goal.cardCount, 'tarjeta', 'tarjetas')}. ` : ''}Reparto parejo entre las semanas que quedan hasta cada fecha límite. Es una propuesta: puedes pagar más o menos.</p>
+    </section>`;
+  } else if (allPaid) {
+    weeksCard = `<section class="card plan-weeks">
+      <div class="understand-head"><h3>Semana a semana</h3>${tag('calculado')}</div>
+      <div class="empty-note">${icon('check', 18)}<span>Ya marcaste como pagadas todas las tarjetas de este periodo. <strong>No te queda un pago pendiente en este plan.</strong> Cuando llegue tu próximo estado, impórtalo para recalcular.</span></div>
     </section>`;
   } else {
     weeksCard = `<div class="empty-note">${icon('info', 18)}<span>No pude armar un plan semanal: necesito una fecha límite vigente y un monto a pagar en tus estados.</span></div>`;
@@ -1120,23 +1258,31 @@ function renderPlan() {
   const cardsHtml = plan.cards.map((c) => {
     const dl = daysLabel(c);
     const target = c.targets[goalKey];
+    const payment = payMap.get(c.statementId);
+    const markBtn = `<button type="button" class="btn btn-small btn-soft btn-block plan-paid-btn" data-action="mark-card-paid" data-statement-id="${esc(c.statementId)}">${icon('check', 15)} Ya pagué esta tarjeta</button>`;
+    const paidBlock = `<div class="paid-note">${icon('check', 16)}<span>Marcaste este periodo como pagado${payment?.paidAt ? ` el ${fmtDate(payment.paidAt)}` : ''}. No se cuenta en tu plan semanal ni en tu presupuesto. El saldo al corte sigue siendo el del estado hasta el próximo corte.</span></div>
+      <button type="button" class="btn btn-small btn-secondary btn-block plan-paid-btn" data-action="unmark-card-paid" data-statement-id="${esc(c.statementId)}">Deshacer “ya pagué”</button>`;
     let body = '';
-    if (c.status === 'programable' && target) {
+    if (c.paid) {
+      body = paidBlock;
+    } else if (c.status === 'programable' && target) {
       body = `<div class="plan-targets">
           <div class="plan-target${goalKey === 'current' ? ' is-active' : ''}"><span>Al corriente</span><strong>${c.targets.current ? fmtMoney(c.targets.current.amount) : '—'}</strong><small>${c.schedules.current ? `${plural(c.weeks, 'pago', 'pagos')} de ~${fmtMoney(c.schedules.current[0].amount)}` : 'No disponible'}</small></div>
           <div class="plan-target${goalKey === 'noInterest' ? ' is-active' : ''}"><span>Sin intereses</span><strong>${c.targets.noInterest ? fmtMoney(c.targets.noInterest.amount) : '—'}</strong><small>${c.schedules.noInterest ? `${plural(c.weeks, 'pago', 'pagos')} de ~${fmtMoney(c.schedules.noInterest[0].amount)}` : 'No disponible'}</small></div>
         </div>
         <ul class="plan-parts">${(target.parts || []).map((p) => `<li><span>${esc(p.label)}</span><strong>${fmtMoney(p.amount)}</strong></li>`).join('')}</ul>
-        <p class="scenario-note">${c.separateMsi && c.msiMonthly > 0 ? `Tu estado separa el pago mínimo de la mensualidad de MSI (${fmtMoney(c.msiMonthly)}); la sumamos donde corresponde para no quedarnos cortos.` : (c.separateMsi ? 'Tu estado publica “Pago mínimo + diferidos”; este periodo no hay una mensualidad de MSI que sumar.' : 'Tu estado no separa el pago mínimo de los MSI; usamos los montos tal como aparecen, sin sumar dos veces la cuota.')}${c.status === 'programable' && goalKey === 'current' && c.targets.noInterest ? ` Si pagas solo lo mínimo, el saldo que no cubras genera intereses.` : ''}</p>`;
+        <p class="scenario-note">${c.separateMsi && c.msiMonthly > 0 ? `Tu estado separa el pago mínimo de la mensualidad de MSI (${fmtMoney(c.msiMonthly)}); la sumamos donde corresponde para no quedarnos cortos.` : (c.separateMsi ? 'Tu estado publica “Pago mínimo + diferidos”; este periodo no hay una mensualidad de MSI que sumar.' : 'Tu estado no separa el pago mínimo de los MSI; usamos los montos tal como aparecen, sin sumar dos veces la cuota.')}${c.status === 'programable' && goalKey === 'current' && c.targets.noInterest ? ` Si pagas solo lo mínimo, el saldo que no cubras genera intereses.` : ''}</p>
+        ${markBtn}`;
     } else if (c.status === 'vencida') {
-      body = `<div class="inline-warning">${icon('info', 16)}<span>La fecha límite de este estado ya pasó (${fmtDate(c.dueDate)}). No armo un plan semanal con una fecha vencida: si ya pagaste, importa un estado más reciente; si no, ponte al corriente lo antes posible.</span></div>`;
+      body = `<div class="inline-warning">${icon('info', 16)}<span>La fecha límite de este estado ya pasó (${fmtDate(c.dueDate)}). No armo un plan semanal con una fecha vencida. Si ya pagaste, marca la tarjeta como pagada abajo; si no, ponte al corriente lo antes posible e importa tu estado más reciente.</span></div>
+        ${markBtn}`;
     } else {
       body = `<div class="empty-note">${icon('info', 18)}<span>No pude armar el plan de esta tarjeta porque falta la fecha límite o el monto a pagar en el estado.</span></div>`;
     }
     return `<section class="card plan-card">
       <div class="plan-card-head">
-        <div class="card-id">${bankMark(c.bank)}<div><strong>${esc(c.label || 'Tarjeta')}</strong><span>Corte ${fmtDate(c.cutDate)} · límite ${c.dueDate ? fmtDate(c.dueDate) : 'sin fecha'}</span></div></div>
-        <span class="status-pill status-${dl.cls}">${esc(dl.text)}</span>
+        <div class="card-id">${bankMark(c.bank)}<div><strong>${esc(c.label || 'Tarjeta')}</strong><span>Corte ${fmtDate(c.cutDate)} (${esc(ageLabel(c.cutDate))}) · límite ${c.dueDate ? fmtDate(c.dueDate) : 'sin fecha'}</span></div></div>
+        ${c.paid ? '<span class="status-pill status-pagada">Pagado</span>' : `<span class="status-pill status-${dl.cls}">${esc(dl.text)}</span>`}
       </div>
       ${body}
     </section>`;
@@ -1147,9 +1293,14 @@ function renderPlan() {
       <h1 class="page-title">Paga a tiempo,<br><em>sin adivinar.</em></h1>
       <p class="page-sub">Calculado con tus últimos estados. Sin capturar nada.</p>
     </div>
+    ${freshnessCard({
+      stale: planFresh.stale,
+      title: `Plan con estados al ${fmtDate(planLatest)} · ${esc(planFresh.age)}`,
+      body: `<p>Hoy es ${fmtDate(todayISO())}. El plan usa los montos de tus últimos estados: no incluye compras posteriores al corte. Si ya pagaste una tarjeta de este periodo, márcala abajo como pagada y dejará de contar en el plan y en tu presupuesto. Si hiciste compras nuevas, importa tu estado más reciente para recalcularlo.</p>`,
+    })}
     ${toggle}
     ${weeksCard}
-    <div class="section-head"><h2 class="section-title">Tus tarjetas</h2><span class="section-count">${plural(plan.cards.length, 'tarjeta', 'tarjetas')}</span></div>
+    <div class="section-head"><h2 class="section-title">Tus tarjetas</h2><span class="section-count">${plural(plan.cards.length, 'tarjeta', 'tarjetas')}${plan.paidCount ? ` · ${plan.paidCount} ${plan.paidCount === 1 ? 'pagada' : 'pagadas'}` : ''}</span></div>
     ${cardsHtml}
     <section class="card plan-note">
       <div class="understand-head"><h3>¿Cómo se calcula?</h3>${tag('calculado')}</div>
@@ -1158,7 +1309,7 @@ function renderPlan() {
         <li><strong>Sin intereses:</strong> pago para no generar intereses + la mensualidad de MSI del periodo, cuando el estado separa el mínimo.</li>
         <li><strong>Semanas:</strong> repartimos el total en pagos parejos desde hoy hasta la fecha límite de cada tarjeta.</li>
       </ul>
-      <p class="scenario-note">Estimado con tus últimos estados. No incluye compras posteriores al corte ni pagos hechos después del corte; eso se suma cuando leamos tu estado de débito. Si pagas solo el mínimo, el saldo que no cubras genera intereses.</p>
+      <p class="scenario-note">Estimado con tus últimos estados${planLatest ? ` (cortes hasta el ${fmtDate(planLatest)}, ${esc(planFresh.age)})` : ''}. No incluye compras posteriores al corte. Si ya pagaste una tarjeta de este periodo, márcala como pagada para que deje de contar; si hiciste compras nuevas, importa tu estado más reciente para recalcular el plan. “Ya pagué” es una declaración tuya: la app no verifica el pago con el banco. Si pagas solo el mínimo, el saldo que no cubras genera intereses.</p>
     </section>
   </div>`;
 }
@@ -1169,11 +1320,12 @@ function renderDeudas() {
     const st = latestStatementForCard(card.id);
     const sum = st ? summarizeStatement(st, todayISO()) : null;
     const dl = sum ? daysLabel(sum) : null;
+    const paid = !!(st && state.cardPayments.some((p) => p.statementId === st.id));
     return `<a class="card-tile" href="#deudas/${esc(card.id)}" data-nav="#deudas/${esc(card.id)}">
-      <div class="tile-top">${bankMark(card.bank)}<div class="tile-name"><strong>${esc(cardLabel(card))}</strong><span>Tarjeta de crédito · ${plural(statementsForCard(card.id).length, 'estado', 'estados')}</span></div><span class="tile-chev">${icon('chevronRight', 18)}</span></div>
+      <div class="tile-top">${bankMark(card.bank)}<div class="tile-name"><strong>${esc(cardLabel(card))}</strong><span>Tarjeta de crédito · ${plural(statementsForCard(card.id).length, 'estado', 'estados')} · corte ${sum?.cutDate ? fmtDate(sum.cutDate, { year: false }) : '—'}</span></div><span class="tile-chev">${icon('chevronRight', 18)}</span></div>
       <div class="tile-figures">
         <div><span class="mini-label">Saldo al corte</span><strong>${sum ? fmtMoney(sum.stateBalance) : '—'}</strong></div>
-        <div><span class="mini-label">Próximo pago</span><strong>${sum?.dueDate ? fmtDate(sum.dueDate) : '—'}</strong>${dl ? `<span class="tile-due status-${dl.cls}">${esc(dl.text)}</span>` : ''}</div>
+        <div><span class="mini-label">Próximo pago</span><strong>${sum?.dueDate ? fmtDate(sum.dueDate) : '—'}</strong>${paid ? '<span class="tile-due status-pagada">Pagado</span>' : dl ? `<span class="tile-due status-${dl.cls}">${esc(dl.text)}</span>` : ''}</div>
       </div>
     </a>`;
   }).join('');
@@ -1210,10 +1362,10 @@ function renderCardDetail(card, statement) {
       <span class="history-amount">${fmtMoney(s.stateBalance)}</span>
     </a>`;
   }).join('');
-  const pastNote = sum.dueStatus === 'pasada' ? `<div class="inline-warning">${icon('info', 16)}<span>Según este estado, la fecha límite ya pasó. La app aún no sabe si lo pagaste; lo veremos al conciliar pagos cuando leamos tu estado de débito.</span></div>` : '';
+  const pastNote = sum.dueStatus === 'pasada' ? `<div class="inline-warning">${icon('info', 16)}<span>Según este estado, la fecha límite ya pasó. La app aún no sabe si lo pagaste: todavía no concilia pagos con tarjeta. Si ya pagaste, importa un estado más reciente.</span></div>` : '';
   return `<div class="page-heading detail-heading">
       <div class="detail-title-row">${bankMark(card.bank, 'lg')}<div><p class="eyebrow">Tarjeta de crédito</p><h1 class="page-title page-title-sm">${esc(cardLabel(card))}</h1></div></div>
-      <p class="page-sub">${isLatest ? 'Estado más reciente' : 'Estado anterior'} · corte ${fmtDate(sum.cutDate)}${getVal(statement, 'periodStart') ? ` · periodo del ${fmtDate(getVal(statement, 'periodStart'))} al ${fmtDate(getVal(statement, 'periodEnd'))}` : ''}</p>
+      <p class="page-sub">${isLatest ? 'Estado más reciente' : 'Estado anterior'} · corte ${fmtDate(sum.cutDate)} (${ageLabel(sum.cutDate)})${getVal(statement, 'periodStart') ? ` · periodo del ${fmtDate(getVal(statement, 'periodStart'))} al ${fmtDate(getVal(statement, 'periodEnd'))}` : ''}</p>
     </div>
     ${parserNote}
     <section class="statement-hero card">
@@ -1250,7 +1402,7 @@ function renderCardDetail(card, statement) {
 
 function renderMemoria() {
   const eventsHtml = state.events.length ? state.events.map((ev) => {
-    const ic = ev.type === 'demo_load' ? 'spark' : ev.type === 'correction' ? 'pencil' : ev.type === 'delete_statement' ? 'trash' : ev.type === 'export' ? 'download' : ev.type === 'backup_restore' || ev.type === 'backup_merge' ? 'archive' : ev.type === 'import' ? 'upload' : 'clock';
+    const ic = ev.type === 'demo_load' ? 'spark' : ev.type === 'correction' || ev.type === 'balance_update' || ev.type === 'balance_clear' ? 'pencil' : ev.type === 'delete_statement' ? 'trash' : ev.type === 'payment_mark' || ev.type === 'payment_undo' ? 'check' : ev.type === 'export' ? 'download' : ev.type === 'backup_restore' || ev.type === 'backup_merge' ? 'archive' : ev.type === 'import' ? 'upload' : 'clock';
     return `<div class="event-row"><span class="event-ico">${icon(ic, 17)}</span><div class="event-main"><div class="event-summary">${esc(ev.summary)}</div><div class="event-time">${esc(fmtDateTime(ev.ts))}</div></div></div>`;
   }).join('') : `<div class="empty-note">${icon('info', 18)}<span>Aún no hay eventos. Importa un estado o prueba con datos de ejemplo.</span></div>`;
   const cardsHtml = state.cards.map((c) => {
@@ -1351,7 +1503,7 @@ function renderDebitReview(pending) {
           <div><span class="mini-label">Cargos</span><strong>${fmtMoney(p.totalOut)}</strong></div>
         </div>
         <div class="statement-pair">
-          <div><span class="mini-label">Saldo final</span><strong>${fmtMoney(p.closingBalance)}</strong></div>
+        <div><span class="mini-label">Saldo al corte</span><strong>${fmtMoney(p.closingBalance)}</strong></div>
           <div><span class="mini-label">Periodo</span><strong>${fmtDate(p.periodStart, { year: false })} – ${fmtDate(p.periodEnd)}</strong></div>
         </div>
         ${issueHtml}
@@ -1635,11 +1787,11 @@ async function persistParsed({ parsed, pdfHash = null, isDemo = false, correctio
   const last4 = getField({ fields: parsed.fields }, 'last4');
   if (!isDemo && state.appMode === 'demo') {
     await clearAll();
-    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.events = []; state.appMode = 'empty';
+    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.events = []; state.appMode = 'empty';
   }
   if (isDemo) {
     await clearAll();
-    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.events = []; state.appMode = 'empty';
+    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.events = []; state.appMode = 'empty';
   }
   let card = state.cards.find((c) => c.bank === bank.code && (c.last4 || null) === (last4 || null));
   if (!card) {
@@ -1689,7 +1841,7 @@ async function persistDebitParsed({ parsed, pdfHash = null }) {
   const acc = parsed.account || {};
   if (state.appMode === 'demo') {
     await clearAll();
-    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.events = []; state.appMode = 'empty';
+    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.events = []; state.appMode = 'empty';
   }
   const baseId = `acct-${bank.code}-${acc.last4 || 'sin-terminacion'}`;
   let account = state.accounts.find((a) => a.id === baseId) || state.accounts.find((a) => a.bank === bank.code && a.kind === 'debit' && (a.last4 || null) === (acc.last4 || null));
@@ -1801,6 +1953,7 @@ async function exportBackup() {
       app: 'mi-semana', backupVersion: 2, exportedAt: new Date().toISOString(),
       appMode: state.appMode === 'demo' ? 'demo' : 'real',
       cards: state.cards, statements: state.statements, accounts: state.accounts, transactions: state.transactions, events: state.events,
+      savingsRate: state.savingsRate, cardPayments: state.cardPayments,
     };
     const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -1822,11 +1975,27 @@ function normalizeBackup(backup) {
   const validCardIds = new Set(cards.map((c) => c.id));
   const statements = backup.statements.filter((s) => s && typeof s === 'object' && s.id && validCardIds.has(s.cardId) && s.fields && typeof s.fields === 'object');
   const events = backup.events.filter((e) => e && typeof e === 'object' && e.id && e.summary);
-  const accounts = (Array.isArray(backup.accounts) ? backup.accounts : []).filter((a) => a && typeof a === 'object' && a.id && a.bank && a.kind !== 'credit');
+  const accounts = (Array.isArray(backup.accounts) ? backup.accounts : [])
+    .filter((a) => a && typeof a === 'object' && a.id && a.bank && a.kind !== 'credit')
+    .map((a) => {
+      const out = { ...a };
+      // El saldo actual es opcional y lo declara la persona; si viene dañado, se ignora.
+      if (!(typeof out.currentBalance === 'number' && Number.isFinite(out.currentBalance) && out.currentBalance >= 0 && /^\d{4}-\d{2}-\d{2}$/.test(String(out.currentBalanceAt || '')))) {
+        delete out.currentBalance;
+        delete out.currentBalanceAt;
+      }
+      return out;
+    });
   const validAccountIds = new Set(accounts.map((a) => a.id));
   const transactions = (Array.isArray(backup.transactions) ? backup.transactions : []).filter((t) => t && typeof t === 'object' && t.id && validAccountIds.has(t.accountId) && t.date && Number.isFinite(t.amount));
+  const validStatementIds = new Set(statements.map((s) => s.id));
+  const cardPayments = (Array.isArray(backup.cardPayments) ? backup.cardPayments : [])
+    .filter((p) => p && typeof p === 'object' && typeof p.statementId === 'string' && validStatementIds.has(p.statementId))
+    .map((p) => ({ statementId: p.statementId, cardId: typeof p.cardId === 'string' ? p.cardId : null, label: typeof p.label === 'string' ? p.label : null, cutDate: typeof p.cutDate === 'string' ? p.cutDate : null, dueDate: typeof p.dueDate === 'string' ? p.dueDate : null, paidAt: /^\d{4}-\d{2}-\d{2}$/.test(String(p.paidAt || '')) ? p.paidAt : null, amount: Number.isFinite(p.amount) ? p.amount : null }));
+  const sr = Number(backup.savingsRate);
+  const savingsRate = [0, 10, 20, 30].includes(sr) ? sr : null;
   const appMode = backup.appMode === 'demo' ? 'demo' : ((cards.length || accounts.length) ? 'real' : 'empty');
-  return { ok: true, data: { appMode, cards, statements, accounts, transactions, events } };
+  return { ok: true, data: { appMode, cards, statements, accounts, transactions, events, cardPayments, savingsRate, exportedAt: typeof backup.exportedAt === 'string' ? backup.exportedAt : null } };
 }
 async function onBackupSelected(file) {
   if (!file) return;
@@ -1843,7 +2012,7 @@ async function onBackupSelected(file) {
   const d = norm.data;
   const currentReal = state.appMode === 'real' && (state.cards.length > 0 || state.accounts.length > 0);
   const canMerge = currentReal && d.appMode === 'real' && (d.statements.length > 0 || d.accounts.length > 0);
-  const body = `<p>El respaldo tiene:</p><ul class="modal-list"><li>${plural(d.cards.length, 'tarjeta', 'tarjetas')}</li><li>${plural(d.statements.length, 'estado', 'estados')}</li><li>${plural(d.accounts.length, 'cuenta de débito', 'cuentas de débito')} y ${plural(d.transactions.length, 'movimiento', 'movimientos')}</li><li>${plural(d.events.length, 'evento', 'eventos')}</li></ul><p class="muted">${d.appMode === 'demo' ? 'Es un respaldo de datos de ejemplo.' : d.exportedAt ? `Exportado el ${esc(fmtDateTime(d.exportedAt))}.` : ''}${canMerge ? '' : ' La fusión solo está disponible cuando ambos lados tienen datos reales; si no, reemplaza lo actual.'}</p>`;
+  const body = `<p>El respaldo tiene:</p><ul class="modal-list"><li>${plural(d.cards.length, 'tarjeta', 'tarjetas')}</li><li>${plural(d.statements.length, 'estado', 'estados')}</li><li>${plural(d.accounts.length, 'cuenta de débito', 'cuentas de débito')} y ${plural(d.transactions.length, 'movimiento', 'movimientos')}</li>${d.cardPayments.length ? `<li>${plural(d.cardPayments.length, 'tarjeta marcada como pagada', 'tarjetas marcadas como pagadas')}</li>` : ''}<li>${plural(d.events.length, 'evento', 'eventos')}</li></ul><p class="muted">${d.appMode === 'demo' ? 'Es un respaldo de datos de ejemplo.' : d.exportedAt ? `Exportado el ${esc(fmtDateTime(d.exportedAt))}.` : ''}${canMerge ? '' : ' La fusión solo está disponible cuando ambos lados tienen datos reales; si no, reemplaza lo actual.'}</p>`;
   const choice = await infoModal({
     title: 'Importar respaldo',
     body,
@@ -1865,7 +2034,7 @@ async function onBackupSelected(file) {
       showToast('Respaldo fusionado sin duplicar lo que ya tenías.');
     } else {
       showBusy('Restaurando respaldo', 'Reemplazando tus datos actuales…');
-      await replaceAll({ appMode: d.appMode, cards: d.cards, statements: d.statements, accounts: d.accounts, transactions: d.transactions, events: d.events });
+      await replaceAll({ appMode: d.appMode, cards: d.cards, statements: d.statements, accounts: d.accounts, transactions: d.transactions, events: d.events, meta: { savingsRate: d.savingsRate != null ? d.savingsRate : state.savingsRate, cardPayments: d.appMode === 'demo' ? [] : d.cardPayments } });
       if (d.appMode !== 'empty') await addEvent('backup_restore', 'Restauraste un respaldo (reemplazando lo anterior)', { cards: d.cards.length, statements: d.statements.length, accounts: d.accounts.length, transactions: d.transactions.length });
       hideBusy();
       await loadData();
@@ -1946,7 +2115,7 @@ async function deleteStatement(statementId) {
         // Sin tarjetas ni cuentas no hay nada que mostrar: volvemos al inicio y
         // limpiamos la memoria para no dejar eventos huérfanos.
         await clearAll();
-        state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.events = []; state.appMode = 'empty';
+        state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.events = []; state.appMode = 'empty';
         go('#situacion');
         showToast('Estado eliminado. No quedan más datos.');
       } else {
@@ -1963,6 +2132,78 @@ async function deleteStatement(statementId) {
   } catch (e) {
     console.error('Delete error', e);
     await alertModal({ title: 'No se pudo eliminar', message: 'Inténtalo de nuevo.' });
+  }
+}
+
+// “Ya pagué”: la persona declara que pagó el periodo actual de una tarjeta.
+// No se verifica con el banco; la tarjeta deja de contar en el plan y el
+// presupuesto, y el saldo al corte sigue siendo el del estado hasta el próximo.
+function planPaymentInfo(statementId) {
+  const entries = latestEntries();
+  const entry = entries.find((e) => e.statement.id === statementId);
+  if (!entry) return null;
+  const plan = currentPlan(entries);
+  const card = plan.cards.find((x) => x.statementId === statementId);
+  if (!card) return null;
+  const goalKey = state.planGoal === 'noInterest' ? 'noInterest' : 'current';
+  const amount = card.targets?.[goalKey]?.amount ?? card.targets?.current?.amount ?? null;
+  return { entry, card, amount };
+}
+async function markCardPaid(statementId) {
+  const info = planPaymentInfo(statementId);
+  if (!info) return;
+  const { entry, card, amount } = info;
+  const goalName = state.planGoal === 'noInterest' ? 'Sin intereses' : 'Al corriente';
+  const ok = await confirmModal({
+    title: '¿Ya pagaste esta tarjeta?',
+    body: `<p>Marca como pagado el periodo de <strong>${esc(cardLabel(entry.card))}</strong> con corte ${fmtDate(entry.sum.cutDate)}${amount != null ? ` (${goalName}: <strong>${fmtMoney(amount)}</strong>)` : ''}.</p><p class="muted">Dejará de contar en tu plan semanal y en tu presupuesto. Hazlo solo si ya pagaste este periodo completo; si fue un pago parcial, todavía no la marques. El saldo al corte seguirá siendo el del estado hasta el próximo corte.</p>`,
+    confirmLabel: 'Sí, ya pagué',
+  });
+  if (!ok) return;
+  state.cardPayments = state.cardPayments.filter((p) => p.statementId !== statementId);
+  state.cardPayments.push({ statementId, cardId: card.cardId, label: card.label, amount, cutDate: card.cutDate, dueDate: card.dueDate, paidAt: todayISO() });
+  await setMeta('cardPayments', state.cardPayments);
+  await addEvent('payment_mark', `Marcaste como pagada ${cardLabel(entry.card)} (corte ${fmtDate(card.cutDate)})${amount != null ? ` · ${fmtMoney(amount)}` : ''}. Ya no cuenta en tu plan semanal.`, { statementId, cardId: card.cardId, amount });
+  render({ keepScroll: true });
+  showToast('Pago marcado. Dejó de contar en tu plan semanal.');
+}
+async function unmarkCardPaid(statementId) {
+  const payment = state.cardPayments.find((p) => p.statementId === statementId);
+  if (!payment) return;
+  const entry = latestEntries().find((e) => e.statement.id === statementId);
+  state.cardPayments = state.cardPayments.filter((p) => p.statementId !== statementId);
+  await setMeta('cardPayments', state.cardPayments);
+  await addEvent('payment_undo', `Deshiciste “ya pagué” de ${entry ? cardLabel(entry.card) : (payment.label || 'una tarjeta')} (corte ${fmtDate(payment.cutDate)}). Vuelve a contar en tu plan semanal.`, { statementId, cardId: payment.cardId });
+  render({ keepScroll: true });
+  showToast('Pago deshecho. La tarjeta vuelve a contar en tu plan.');
+}
+
+// Saldo actual declarado por la persona (opcional). No es una conexión bancaria:
+// solo se guarda el número que ella ve hoy en su banco, con su fecha, para que
+// la app no presente el saldo al corte como si fuera el de hoy.
+async function editCurrentBalance(accountId) {
+  const account = state.accounts.find((a) => a.id === accountId);
+  if (!account) return;
+  const existing = Number.isFinite(account.currentBalance) && !!account.currentBalanceAt;
+  const res = await balanceModal({ account, existing });
+  if (!res) return;
+  try {
+    if (res.action === 'clear') {
+      delete account.currentBalance;
+      delete account.currentBalanceAt;
+      await addEvent('balance_clear', `Quitaste el saldo actual de ${accountLabel(account)}; se vuelve a mostrar el saldo al corte ${fmtDate(account.cutDate)}`, { accountId: account.id });
+    } else {
+      account.currentBalance = res.amount;
+      account.currentBalanceAt = todayISO();
+      await addEvent('balance_update', `Actualizaste el saldo actual de ${accountLabel(account)} a ${fmtMoney(res.amount)} (según ti, ${fmtDate(account.currentBalanceAt)})`, { accountId: account.id, amount: res.amount });
+    }
+    account.updatedAt = new Date().toISOString();
+    await dbPut('accounts', account);
+    render({ keepScroll: true });
+    showToast(res.action === 'clear' ? 'Saldo actual quitado. Se muestra el saldo al corte.' : 'Saldo actual guardado. Es el que tú viste hoy.');
+  } catch (e) {
+    console.error('Balance update error', e);
+    await alertModal({ title: 'No se pudo guardar el saldo', message: 'Inténtalo de nuevo.' });
   }
 }
 
@@ -1991,6 +2232,9 @@ async function handleAction(action, el) {
     }
     case 'edit-statement': await editStatement(el.getAttribute('data-statement-id')); break;
     case 'delete-statement': await deleteStatement(el.getAttribute('data-statement-id')); break;
+    case 'edit-current-balance': await editCurrentBalance(el.getAttribute('data-account-id')); break;
+    case 'mark-card-paid': await markCardPaid(el.getAttribute('data-statement-id')); break;
+    case 'unmark-card-paid': await unmarkCardPaid(el.getAttribute('data-statement-id')); break;
     default: break;
   }
 }

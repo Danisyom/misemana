@@ -1,6 +1,6 @@
-# Mi Semana — Fase 1A + plan semanal, caja y presupuesto (Fase 1B)
+# Mi Semana — Fase 1A + plan, caja, presupuesto y datos al día (Fase 1B)
 
-**Tu dinero, en claro.** App web instalable (PWA) para Android que lee estados de cuenta en PDF (crédito de Nu y BBVA; débito de BBVA, Banamex y Nu) directamente en tu teléfono y arma tu situación de deuda, tu plan semanal de pagos, tu caja (ingreso detectado, gastos, pagos a tarjetas y movimientos) y tu presupuesto semanal. Sin capturar datos, sin contraseñas bancarias y sin subir el PDF a internet.
+**Tu dinero, en claro.** App web instalable (PWA) para Android que lee estados de cuenta en PDF (crédito de Nu y BBVA; débito de BBVA, Banamex y Nu) directamente en tu teléfono y arma tu situación de deuda, tu plan semanal de pagos, tu caja (ingreso detectado, gastos, pagos a tarjetas y movimientos) y tu presupuesto semanal. Te dice **qué tan al día está tu información** (fechas de corte y antigüedad de cada dato) y te permite actualizar el saldo de hoy de tus cuentas o marcar tarjetas como “ya pagué”. Sin capturar datos para importar, sin contraseñas bancarias y sin subir el PDF a internet.
 
 **Enlace:** https://danisyom.github.io/misemana/
 **Repositorio:** https://github.com/Danisyom/misemana
@@ -17,15 +17,17 @@
 - **Plan semanal de pagos (Fase 1B):** con tus últimos estados, calcula cuánto pagar esta semana y las siguientes hasta la fecha límite. Dos metas: **Al corriente** (pago mínimo + mensualidad MSI cuando el estado los separa) y **Sin intereses** (pago para no generar intereses + mensualidad MSI). Suma varias tarjetas, reparte el total en pagos parejos y muestra el desglose. Es una propuesta estimada: aún no registra pagos ni incluye compras posteriores al corte.
 - **Caja (débito, Fase 1B):** nueva pestaña **Caja**. Con tus estados de débito detecta tu **ingreso semanal recurrente** (solo depósitos con patrón, p. ej. Banorte; si no hay patrón, no inventa), tus **gastos con débito/efectivo** por categoría, tus **pagos a tarjetas**, las **transferencias entre tus cuentas** (no cuentan como ingreso ni gasto) y las transferencias a terceros. Muestra cada cuenta con su saldo, periodo y todos sus movimientos clasificados.
 - **Presupuesto semanal y compromisos (v0.5.0):** en **Caja** calcula cuánto te queda esta semana y la próxima: ingreso semanal − ahorro − plan de tarjetas − compromisos con débito − gastos variables estimados. Puedes elegir cuánto apartar (0%, 10%, 20% o 30% de tu ingreso; se guarda en tu teléfono). Verás el desglose de cada semana, un aviso si el plan y los gastos superan tu ingreso y la explicación de la fórmula. La sección **Compromisos y suscripciones** separa los cargos con débito (se apartan en el presupuesto) de los que se cobran con tarjeta (ya están dentro de tu deuda y tu plan; no se suman otra vez). Son candidatos detectados por patrón, no contratos confirmados. Sin ingreso recurrente no se inventa presupuesto. En **Situación** aparece un resumen de "esta semana".
+- **Datos al día (v0.6.0):** la app no se conecta al banco, así que no presenta un dato al corte como si fuera de hoy. En Situación, Caja y Plan hay una tarjeta de frescura con las fechas de tus estados y cuántos días tienen (p. ej. “Tarjetas: cortes hasta el 21 dic 2026 (hace 8 días) · Débito: movimientos hasta el 11 dic 2026 (hace 18 días)”), y el botón **Importar estado nuevo**. Cada cuenta de débito muestra **saldo al corte** con su fecha y antigüedad (ya no dice “saldo final”); si quieres el de hoy, ábrela y toca **Actualizar saldo de hoy**: escribes el saldo que ves en tu banco y se guarda como **saldo actual (según ti)** con la fecha de hoy. Es opcional, se puede quitar y no cambia movimientos, presupuesto ni plan. En **Plan**, cada tarjeta tiene **Ya pagué esta tarjeta**: al confirmarlo, la tarjeta deja de contar en el plan semanal y en el presupuesto, con botón **Deshacer “ya pagué”**. En Situación, Plan y Deudas esa tarjeta aparece como **Pagado**.
 - **Memoria local:** registro de eventos (importaciones, correcciones, exportaciones, etc.).
-- **Respaldo:** exportar e importar un JSON con tarjetas, estados, cuentas de débito, movimientos, MSI y eventos. Se puede fusionar o reemplazar. No incluye PDFs. La preferencia de ahorro (0–30%) es local y no va en el respaldo.
+- **Respaldo:** exportar e importar un JSON con tarjetas, estados, cuentas de débito, movimientos, saldo actual, tarjetas marcadas como pagadas, preferencia de ahorro (0–30%), MSI y eventos. Se puede fusionar o reemplazar. No incluye PDFs. Al fusionar se conserva el saldo actual más reciente y se unen los pagos marcados.
 - **Datos de ejemplo** para conocer la app sin usar estados reales.
 - **Funciona sin internet** después de la primera carga (service worker). La importación de PDFs también es local.
 - **Se actualiza sola (desde v0.2.1):** con internet, el service worker sirve primero la versión más reciente y guarda copia para cuando no hay red. La app busca actualizaciones al abrir y al volver a primer plano.
 
 ## Qué no hace todavía
 
-- No lee todavía estados de crédito de Banamex ni de Revolut (Banamex solo se lee en débito). Tampoco hay todavía confirmación de contratos ni conciliación fina de pagos; el ingreso detectado, los gastos, el plan de pagos, el presupuesto semanal, los compromisos detectados y el enlace de transferencias internas ya están.
+- No lee todavía estados de crédito de Banamex ni de Revolut (Banamex solo se lee en débito). Tampoco hay todavía confirmación de contratos ni conciliación automática de pagos; el ingreso detectado, los gastos, el plan de pagos, el presupuesto semanal, los compromisos detectados y el enlace de transferencias internas ya están.
+- **No se conecta al banco:** la deuda, los gastos, el ingreso y el plan se actualizan cuando importas un estado más reciente; lo que pasó después del corte no se conoce. **Saldo actual** y **“ya pagué”** son declaraciones tuyas, con fecha, que la app no verifica con el banco; “ya pagué” supone el periodo completo (si fue pago parcial, no marques la tarjeta). Tener saldos y movimientos en tiempo real automáticamente requeriría conexión bancaria (open banking), que es una fase posterior.
 - No hay IA conversacional en esta fase: las explicaciones son locales, deterministas y usan tus cifras; la IA que entiende tu situación llega en la Fase 4.
 - No hay conexión automática con bancos ni se piden credenciales.
 - No interpreta capturas o fotos: por ahora solo PDFs con texto. Si un PDF es una imagen escaneada, lo avisa y no inventa datos.
@@ -45,7 +47,7 @@ La app se actualiza sola cuando hay internet: al abrirla o volver a ella descarg
 
 1. Abre **https://danisyom.github.io/misemana/update.html** en el mismo navegador donde usas la app (Chrome o Edge).
 2. La página dice “Actualizando Mi Semana…”, limpia la caché de la app y vuelve a abrirla. **No borra tus tarjetas, estados ni memoria.**
-3. Comprueba en **Ajustes → Acerca de Mi Semana** que diga **App 0.5.0 · Lector local 1a-0.2**.
+3. Comprueba en **Ajustes → Acerca de Mi Semana** que diga **App 0.6.0 · Lector local 1a-0.2**.
 
 También puedes usar **Ajustes → Forzar actualización de la app** (hace lo mismo desde dentro de la app).
 
@@ -71,6 +73,6 @@ También puedes usar **Ajustes → Forzar actualización de la app** (hace lo mi
 
 ## Lo que sigue
 
-**Fase 1B (en curso):** ya están el plan semanal de pagos, la caja (débito, ingreso detectado, gastos y movimientos) y el presupuesto semanal con compromisos detectados. Siguen la confirmación de contratos, la conciliación fina de pagos y más formatos de banco. Después: rutinas (Excel), APK con recordatorios y notificaciones, fotos, IA que entiende tu situación y, más adelante, evaluación de open banking.
+**Fase 1B (en curso):** ya están el plan semanal de pagos, la caja (débito, ingreso detectado, gastos y movimientos), el presupuesto semanal con compromisos detectados y los datos al día (frescura, saldo actual y “ya pagué”). Siguen la conciliación automática de pagos con tarjeta, la confirmación de contratos y más formatos de banco. Después: rutinas (Excel), APK con recordatorios y notificaciones, fotos, IA que entiende tu situación y, más adelante, evaluación de open banking para tener saldos y movimientos en tiempo real.
 
 Hecho para usarse en el teléfono, sin publicidad y sin venta de datos.

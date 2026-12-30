@@ -278,6 +278,7 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
 .status-hoy { color: #7A521B; background: var(--accent-soft); border-color: rgba(198, 138, 62, .22); }
 .status-pasada { color: var(--danger); background: var(--danger-soft); border-color: rgba(169, 54, 42, .16); }
 .status-sin-fecha { color: var(--muted); background: #EFEAE1; border-color: var(--line); }
+.status-pagada { color: var(--primary); background: var(--primary-soft); border-color: rgba(17, 90, 69, .2); }
 .pay-main { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px; margin: 14px 0 12px; }
 .pay-date-block { min-width: 118px; }
 .pay-date { font-family: var(--serif); font-size: 25px; font-weight: 700; letter-spacing: -.015em; margin-top: 4px; line-height: 1.05; }
@@ -354,6 +355,7 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
 .tile-due.status-pasada { color: var(--danger); background: none; padding: 0; border: 0; }
 .tile-due.status-hoy { color: var(--accent); background: none; padding: 0; border: 0; }
 .tile-due.status-sin-fecha { color: var(--muted); background: none; padding: 0; border: 0; }
+.tile-due.status-pagada { color: var(--primary); background: none; padding: 0; border: 0; }
 .detail-heading { margin-top: 4px; }
 .detail-title-row { display: flex; align-items: center; gap: 12px; }
 .detail-title-row .eyebrow { margin-bottom: 2px; }
@@ -481,6 +483,9 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
 .plan-card { padding: 15px 16px; margin-bottom: 10px; }
 .plan-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
 .plan-card-head .status-pill { flex-shrink: 0; }
+.paid-note { display: flex; align-items: flex-start; gap: 8px; background: var(--ok-soft); color: #1B5E43; border-radius: 12px; padding: 10px 11px; font-size: 11.5px; line-height: 1.45; margin: 0 0 10px; }
+.paid-note .ico { flex-shrink: 0; margin-top: 1px; }
+.plan-paid-btn { margin-top: 10px; }
 .plan-targets { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .plan-target { background: var(--surface-2); border: 1px solid var(--line); border-radius: 14px; padding: 9px 10px; min-width: 0; }
 .plan-target.is-active { background: var(--ok-soft); border-color: rgba(31, 107, 74, .2); }
@@ -538,6 +543,28 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
 .tx-amount { flex-shrink: 0; font-size: 13px; font-weight: 750; font-variant-numeric: tabular-nums; white-space: nowrap; padding-top: 10px; }
 .tx-amount.is-out { color: var(--ink); }
 .tx-amount.is-in { color: var(--ok); }
+
+/* ---------- Frescura de datos y saldo actual ---------- */
+.freshness-card { margin: 14px 0 2px; padding: 13px 15px; border-left: 3px solid var(--primary); background: var(--surface); }
+.freshness-card.is-stale { border-left-color: var(--accent); background: #FDF8EF; }
+.freshness-head { display: flex; align-items: flex-start; gap: 8px; }
+.freshness-head .ico { flex-shrink: 0; color: var(--primary); margin-top: 1px; }
+.freshness-card.is-stale .freshness-head .ico { color: #A9691C; }
+.freshness-head strong { font-size: 12.5px; line-height: 1.35; font-weight: 750; color: var(--ink); }
+.freshness-body p { font-size: 11.5px; line-height: 1.5; color: var(--ink-soft); margin: 5px 0 0; }
+.freshness-body p.muted { color: var(--muted); }
+.freshness-cta { margin-top: 10px; }
+.section-hint { margin: -4px 2px 9px; }
+.account-figures em { display: block; font-style: normal; font-size: 9px; line-height: 1.35; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; max-width: 136px; }
+.account-figures.is-current strong { color: var(--primary); }
+.account-figures.is-current span { color: var(--primary); font-weight: 700; }
+.balance-editor { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 11px; margin-bottom: 9px; border: 1px dashed var(--line-strong); border-radius: 13px; background: rgba(17, 90, 69, .035); }
+.balance-editor > div { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.balance-editor .mini-label { font-size: 9px; }
+.balance-editor strong { font-size: 15px; font-weight: 750; font-variant-numeric: tabular-nums; line-height: 1.25; }
+.balance-editor em { font-style: normal; font-size: 10px; line-height: 1.4; color: var(--muted); }
+.balance-editor .btn { flex-shrink: 0; }
+.balance-hint { margin: 0 0 9px; }
 
 /* ---------- Presupuesto semanal ---------- */
 .is-negative { color: var(--danger) !important; }

@@ -103,13 +103,17 @@ export async function loadAll() {
 }
 
 /** Reemplaza por completo el contenido de la app (con una sola transacción). */
-export async function replaceAll({ appMode = 'empty', cards = [], statements = [], events = [], accounts = [], transactions = [] } = {}) {
+export async function replaceAll({ appMode = 'empty', cards = [], statements = [], events = [], accounts = [], transactions = [], meta = {} } = {}) {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORES, 'readwrite');
     for (const store of STORES) tx.objectStore(store).clear();
     tx.objectStore('meta').put({ key: 'appMode', value: appMode });
     tx.objectStore('meta').put({ key: 'schemaVersion', value: 1 });
+    for (const [key, value] of Object.entries(meta || {})) {
+      if (key === 'appMode' || key === 'schemaVersion') continue;
+      tx.objectStore('meta').put({ key, value });
+    }
     for (const card of cards) tx.objectStore('cards').put(card);
     for (const st of statements) tx.objectStore('statements').put(st);
     for (const ev of events) tx.objectStore('events').put(ev);
@@ -129,6 +133,9 @@ export async function clearAll() {
 export async function mergeBackup(backup) {
   const db = await openDB();
   const [cards, statements, events, accounts, transactions] = await Promise.all([dbGetAll('cards'), dbGetAll('statements'), dbGetAll('events'), dbGetAll('accounts'), dbGetAll('transactions')]);
+  // Preferencias locales que no deben perderse al fusionar (replaceAll limpia meta).
+  const savingsRate = await getMeta('savingsRate', 0);
+  const currentPayments = await getMeta('cardPayments', []);
   const current = { cards: [...cards], statements: [...statements], events: [...events], accounts: [...accounts], transactions: [...transactions] };
   const cardIdMap = new Map();
   const cardIdByKey = (bank, last4) => `${bank}|${last4 || 'sin-terminacion'}`;
@@ -175,8 +182,19 @@ export async function mergeBackup(backup) {
     const existing = existingAccounts.get(key);
     if (existing) {
       acctIdMap.set(incoming.id, existing.id);
+      const prevManual = (Number.isFinite(existing.currentBalance) && existing.currentBalanceAt)
+        ? { currentBalance: existing.currentBalance, currentBalanceAt: existing.currentBalanceAt } : null;
       if (String(incoming.cutDate || '') > String(existing.cutDate || '')) {
         Object.assign(existing, { ...incoming, id: existing.id });
+      }
+      // El saldo actual lo declara la persona: conserva el más reciente de ambos lados.
+      const incomingManual = Number.isFinite(incoming.currentBalance) && incoming.currentBalanceAt
+        ? { currentBalance: incoming.currentBalance, currentBalanceAt: incoming.currentBalanceAt } : null;
+      const candidates = [prevManual, incomingManual].filter(Boolean);
+      if (candidates.length) {
+        candidates.sort((x, y) => String(y.currentBalanceAt).localeCompare(String(x.currentBalanceAt)));
+        existing.currentBalance = candidates[0].currentBalance;
+        existing.currentBalanceAt = candidates[0].currentBalanceAt;
       }
     } else {
       const newId = current.accounts.some((a) => a.id === incoming.id) ? `acct-${crypto.randomUUID()}` : incoming.id;
@@ -196,6 +214,14 @@ export async function mergeBackup(backup) {
     if (current.transactions.some((t) => t.id === copy.id)) copy.id = `tx-${crypto.randomUUID()}`;
     current.transactions.push(copy); existingTx.add(txSig(copy)); addedTransactions++;
   }
+  // Pagos declarados (“ya pagué”): se unen por estado; si ambos lados tienen el mismo, gana el más reciente.
+  const paymentsByStatement = new Map();
+  for (const p of [...(Array.isArray(currentPayments) ? currentPayments : []), ...(Array.isArray(backup.cardPayments) ? backup.cardPayments : [])]) {
+    if (!p || typeof p !== 'object' || typeof p.statementId !== 'string') continue;
+    const prev = paymentsByStatement.get(p.statementId);
+    if (!prev || String(p.paidAt || '') >= String(prev.paidAt || '')) paymentsByStatement.set(p.statementId, p);
+  }
+  const mergedPayments = [...paymentsByStatement.values()].filter((p) => current.statements.some((s) => s.id === p.statementId));
   await replaceAll({
     appMode: 'real',
     cards: current.cards,
@@ -203,6 +229,7 @@ export async function mergeBackup(backup) {
     events: current.events,
     accounts: current.accounts,
     transactions: current.transactions,
+    meta: { savingsRate, cardPayments: mergedPayments },
   });
   return { addedCards, addedStatements, addedEvents, addedAccounts, addedTransactions };
 }

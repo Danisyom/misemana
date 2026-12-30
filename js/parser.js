@@ -963,6 +963,37 @@ export function buildPaymentPlan(statements, todayISO) {
   };
 }
 
+/**
+ * Ajusta un plan cuando la persona marcó como pagadas tarjetas de su periodo actual.
+ * La tarjeta pagada deja de contar en las metas semanales (y por tanto en el
+ * presupuesto), pero su saldo al corte sigue siendo el del estado hasta el
+ * siguiente corte. Es una declaración de la persona, no una conciliación bancaria.
+ */
+export function applyPaidCards(plan, payments = []) {
+  if (!plan || !Array.isArray(plan.cards)) return plan;
+  const paidIds = new Set((payments || []).filter((p) => p && p.statementId).map((p) => p.statementId));
+  const cards = plan.cards.map((c) => ({ ...c, paid: paidIds.has(c.statementId) || paidIds.has(c.id) }));
+  const buildGoal = (key) => {
+    const active = cards.filter((c) => !c.paid && c.schedules && c.schedules[key] && c.schedules[key].length);
+    const total = round2(active.reduce((s, c) => s + (c.targets?.[key]?.amount || 0), 0));
+    const maxWeeks = active.reduce((m, c) => Math.max(m, c.schedules[key].length), 0);
+    const schedule = [];
+    let cumulative = 0;
+    for (let i = 0; i < maxWeeks; i++) {
+      const amount = round2(active.reduce((s, c) => s + (c.schedules[key][i]?.amount || 0), 0));
+      cumulative = round2(cumulative + amount);
+      schedule.push({ index: i + 1, startISO: addDaysISO(plan.updatedAt, i * 7), endISO: addDaysISO(plan.updatedAt, i * 7 + 6), amount, cumulative });
+    }
+    return { key, total, weeks: maxWeeks, schedule, cardCount: active.length };
+  };
+  return {
+    ...plan,
+    cards,
+    goals: { current: buildGoal('current'), noInterest: buildGoal('noInterest') },
+    paidCount: cards.filter((c) => c.paid).length,
+  };
+}
+
 // ---------- Estados de débito y actividad de caja (Fase 1B) ----------
 
 export const DEBIT_PARSER_VERSION = '1b-0.1';
