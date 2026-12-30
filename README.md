@@ -1,13 +1,13 @@
 # Mi Semana — Fase 1A + plan semanal (Fase 1B)
 
-**Tu deuda, en claro.** App web instalable (PWA) para Android que lee un estado de cuenta de crédito en PDF (Nu o BBVA) directamente en tu teléfono y arma tu situación de deuda y tu plan semanal de pagos: saldo, corte, próximo pago, intereses, MSI, cargos recurrentes y cuánto pagar cada semana. Sin capturar datos, sin contraseñas bancarias y sin subir el PDF a internet.
+**Tu dinero, en claro.** App web instalable (PWA) para Android que lee estados de cuenta en PDF (crédito de Nu y BBVA; débito de BBVA, Banamex y Nu) directamente en tu teléfono y arma tu situación de deuda, tu plan semanal de pagos y tu caja: ingreso detectado, gastos, pagos a tarjetas y movimientos. Sin capturar datos, sin contraseñas bancarias y sin subir el PDF a internet.
 
 **Enlace:** https://danisyom.github.io/misemana/
 **Repositorio:** https://github.com/Danisyom/misemana
 
 ## Qué hace esta fase
 
-- **Importa un PDF de crédito** (Nu o BBVA) en el teléfono. Los PDFs con texto se procesan localmente con PDF.js; si el PDF está protegido, pide la contraseña solo para abrirlo y no la guarda.
+- **Importa un PDF de crédito o de débito** en el teléfono. Crédito: Nu y BBVA. Débito: BBVA (Libretón / Cuenta Digital), Banamex (MiCuenta) y Nu (Cuenta Nu). Los PDFs con texto se procesan localmente con PDF.js; si el PDF está protegido, pide la contraseña solo para abrirlo y no la guarda. La app detecta sola si el estado es de crédito o de débito.
 - **Extrae con fuente:** banco, tarjeta (últimos 4), periodo, corte, fecha límite, saldo al corte, pago para no generar intereses, pago mínimo, pago mínimo + diferidos a meses, intereses, IVA, comisiones, pagos, saldo anterior, límite de crédito, crédito disponible, saldo deudor total, saldo a meses y tasa de interés anual (sin IVA cuando el estado la publica así).
 - **Reconstruye MSI:** detecta los cargos a meses sin intereses, el avance "X de Y", la cuota, el monto original y el saldo pendiente; calcula las cuotas futuras si el banco no publica el saldo.
 - **Lee los escenarios de pago:** la tabla "Cuánto pagarías por tus compras regulares" (pago mínimo, 2 veces, 5 veces, pago para no generar intereses) con meses e intereses.
@@ -15,6 +15,7 @@
 - **"Tu situación":** deuda total estimada (saldo del estado + cuotas MSI por cargar), próximos pagos, intereses del periodo, MSI y cargos recurrentes. Cada cifra muestra su fuente, fecha y sello: Leído / Inferido / Estimado / Calculado / Corregido / Falta.
 - **"Lo que debes saber" y "Entiende tu estado":** explicaciones locales y deterministas con tus cifras: opciones de pago, cuánto tardarías y cuánto pagarías de intereses si pagas solo el mínimo, desglose de intereses + IVA, uso de tu límite de crédito y glosario. Sin IA en la nube: no inventa datos.
 - **Plan semanal de pagos (Fase 1B):** con tus últimos estados, calcula cuánto pagar esta semana y las siguientes hasta la fecha límite. Dos metas: **Al corriente** (pago mínimo + mensualidad MSI cuando el estado los separa) y **Sin intereses** (pago para no generar intereses + mensualidad MSI). Suma varias tarjetas, reparte el total en pagos parejos y muestra el desglose. Es una propuesta estimada: aún no registra pagos ni incluye compras posteriores al corte.
+- **Caja (débito, Fase 1B):** nueva pestaña **Caja**. Con tus estados de débito detecta tu **ingreso semanal recurrente** (solo depósitos con patrón, p. ej. Banorte; si no hay patrón, no inventa), tus **gastos con débito/efectivo** por categoría, tus **pagos a tarjetas**, las **transferencias entre tus cuentas** (no cuentan como ingreso ni gasto) y las transferencias a terceros. Muestra cada cuenta con su saldo, periodo y todos sus movimientos clasificados.
 - **Memoria local:** registro de eventos (importaciones, correcciones, exportaciones, etc.).
 - **Respaldo:** exportar e importar un JSON con tarjetas, estados, MSI y eventos. Se puede fusionar o reemplazar. No incluye PDFs.
 - **Datos de ejemplo** para conocer la app sin usar estados reales.
@@ -23,8 +24,7 @@
 
 ## Qué no hace todavía
 
-- No lee todavía estados de **débito**, ni de Banamex o Revolut; eso es el siguiente bloque de la Fase 1B.
-- No construye todavía el ingreso conservador ni el presupuesto automático de caja, ni concilia pagos entre débito y crédito. El plan semanal ya está, calculado con los estados de crédito.
+- No lee todavía estados de crédito de Banamex ni de Revolut (Banamex solo se lee en débito). Tampoco hay todavía presupuesto semanal automático (ingreso − ahorro − compromisos − gastos), contratos ni conciliación fina de pagos; el ingreso detectado, los gastos, el plan de pagos y el enlace de transferencias internas ya están.
 - No hay IA conversacional en esta fase: las explicaciones son locales, deterministas y usan tus cifras; la IA que entiende tu situación llega en la Fase 4.
 - No hay conexión automática con bancos ni se piden credenciales.
 - No interpreta capturas o fotos: por ahora solo PDFs con texto. Si un PDF es una imagen escaneada, lo avisa y no inventa datos.
@@ -44,14 +44,14 @@ La app se actualiza sola cuando hay internet: al abrirla o volver a ella descarg
 
 1. Abre **https://danisyom.github.io/misemana/update.html** en el mismo navegador donde usas la app (Chrome o Edge).
 2. La página dice “Actualizando Mi Semana…”, limpia la caché de la app y vuelve a abrirla. **No borra tus tarjetas, estados ni memoria.**
-3. Comprueba en **Ajustes → Acerca de Mi Semana** que diga **App 0.3.0 · Lector local 1a-0.2**.
+3. Comprueba en **Ajustes → Acerca de Mi Semana** que diga **App 0.4.0 · Lector local 1a-0.2**.
 
 También puedes usar **Ajustes → Forzar actualización de la app** (hace lo mismo desde dentro de la app).
 
 ## Privacidad
 
 - El PDF se procesa en tu teléfono; **no se sube a ningún servidor** y **no se guarda**.
-- Solo se conservan los campos extraídos, los MSI, los cargos recurrentes y las líneas de fuente (redactadas).
+- Solo se conservan los campos extraídos, los MSI, los cargos recurrentes, las líneas de fuente (redactadas) y, si importas estados de débito, los movimientos (fecha, descripción, monto y categoría) para tu caja.
 - No se piden credenciales bancarias ni número completo de tarjeta.
 - El respaldo no incluye los PDFs originales. En esta versión no va cifrado; guárdalo en un lugar seguro.
 - Puedes borrar todos tus datos desde **Ajustes**. Los datos de ejemplo se pueden quitar desde el aviso superior.
@@ -69,6 +69,6 @@ También puedes usar **Ajustes → Forzar actualización de la app** (hace lo mi
 
 ## Lo que sigue
 
-**Fase 1B (en curso):** ya está el plan semanal de pagos. Siguen estados de débito, ingreso conservador, presupuesto automático de caja, conciliación débito↔tarjeta, contratos detectados y el resto de bancos. Después: rutinas (Excel), APK con recordatorios y notificaciones, fotos, IA que entiende tu situación y, más adelante, evaluación de open banking.
+**Fase 1B (en curso):** ya están el plan semanal de pagos y la caja (débito, ingreso detectado, gastos y movimientos). Siguen el presupuesto semanal automático (ingreso − ahorro − compromisos − gastos), los contratos detectados, la conciliación fina de pagos y más formatos de banco. Después: rutinas (Excel), APK con recordatorios y notificaciones, fotos, IA que entiende tu situación y, más adelante, evaluación de open banking.
 
 Hecho para usarse en el teléfono, sin publicidad y sin venta de datos.

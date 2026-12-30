@@ -1,7 +1,7 @@
 // Almacenamiento local de Mi Semana (IndexedDB). Nada sale del teléfono.
 const DB_NAME = 'mi-semana';
-const DB_VERSION = 1;
-const STORES = ['meta', 'cards', 'statements', 'events'];
+const DB_VERSION = 2;
+const STORES = ['meta', 'cards', 'statements', 'events', 'accounts', 'transactions'];
 let dbPromise = null;
 
 function openDB() {
@@ -84,22 +84,26 @@ export async function setMeta(key, value) {
 }
 
 export async function loadAll() {
-  const [appMode, cards, statements, events] = await Promise.all([
+  const [appMode, cards, statements, events, accounts, transactions] = await Promise.all([
     getMeta('appMode', 'empty'),
     dbGetAll('cards'),
     dbGetAll('statements'),
     dbGetAll('events'),
+    dbGetAll('accounts'),
+    dbGetAll('transactions'),
   ]);
   return {
     appMode: appMode || 'empty',
     cards: cards || [],
     statements: statements || [],
+    accounts: accounts || [],
+    transactions: transactions || [],
     events: (events || []).sort((a, b) => String(b.ts).localeCompare(String(a.ts)) || String(b.id).localeCompare(String(a.id))),
   };
 }
 
 /** Reemplaza por completo el contenido de la app (con una sola transacción). */
-export async function replaceAll({ appMode = 'empty', cards = [], statements = [], events = [] } = {}) {
+export async function replaceAll({ appMode = 'empty', cards = [], statements = [], events = [], accounts = [], transactions = [] } = {}) {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORES, 'readwrite');
@@ -109,6 +113,8 @@ export async function replaceAll({ appMode = 'empty', cards = [], statements = [
     for (const card of cards) tx.objectStore('cards').put(card);
     for (const st of statements) tx.objectStore('statements').put(st);
     for (const ev of events) tx.objectStore('events').put(ev);
+    for (const acct of accounts) tx.objectStore('accounts').put(acct);
+    for (const t of transactions) tx.objectStore('transactions').put(t);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error || new Error('No se pudo guardar el respaldo.'));
     tx.onabort = () => reject(tx.error || new Error('Guardado cancelado.'));
@@ -116,19 +122,20 @@ export async function replaceAll({ appMode = 'empty', cards = [], statements = [
 }
 
 export async function clearAll() {
-  return replaceAll({ appMode: 'empty', cards: [], statements: [], events: [] });
+  return replaceAll({ appMode: 'empty', cards: [], statements: [], events: [], accounts: [], transactions: [] });
 }
 
 /** Fusiona un respaldo con los datos actuales. Devuelve cuántos elementos agregó. */
 export async function mergeBackup(backup) {
   const db = await openDB();
-  const [cards, statements, events] = await Promise.all([dbGetAll('cards'), dbGetAll('statements'), dbGetAll('events')]);
-  const current = { cards: [...cards], statements: [...statements], events: [...events] };
+  const [cards, statements, events, accounts, transactions] = await Promise.all([dbGetAll('cards'), dbGetAll('statements'), dbGetAll('events'), dbGetAll('accounts'), dbGetAll('transactions')]);
+  const current = { cards: [...cards], statements: [...statements], events: [...events], accounts: [...accounts], transactions: [...transactions] };
   const cardIdMap = new Map();
   const cardIdByKey = (bank, last4) => `${bank}|${last4 || 'sin-terminacion'}`;
   for (const c of current.cards) cardIdByKey(c.bank, c.last4);
   const existingCardKeys = new Map(current.cards.map((c) => [cardIdByKey(c.bank, c.last4), c]));
   let addedCards = 0; let addedStatements = 0; let addedEvents = 0;
+  let addedAccounts = 0; let addedTransactions = 0;
   for (const incoming of backup.cards || []) {
     const key = cardIdByKey(incoming.bank, incoming.last4);
     const existing = existingCardKeys.get(key);
@@ -158,13 +165,46 @@ export async function mergeBackup(backup) {
     if (eventIds.has(ev.id)) continue;
     current.events.push(ev); eventIds.add(ev.id); addedEvents++;
   }
+  // Cuentas de débito: una por banco + últimos 4. Se conserva la más reciente.
+  const acctKey = (a) => `${a.bank}|${a.kind || 'debit'}|${a.last4 || 'sin-terminacion'}`;
+  const acctIdMap = new Map();
+  const existingAccounts = new Map(current.accounts.map((a) => [acctKey(a), a]));
+  for (const incoming of backup.accounts || []) {
+    if (!incoming || !incoming.id || !incoming.bank) continue;
+    const key = acctKey(incoming);
+    const existing = existingAccounts.get(key);
+    if (existing) {
+      acctIdMap.set(incoming.id, existing.id);
+      if (String(incoming.cutDate || '') > String(existing.cutDate || '')) {
+        Object.assign(existing, { ...incoming, id: existing.id });
+      }
+    } else {
+      const newId = current.accounts.some((a) => a.id === incoming.id) ? `acct-${crypto.randomUUID()}` : incoming.id;
+      const copy = { ...incoming, id: newId };
+      current.accounts.push(copy); existingAccounts.set(key, copy); acctIdMap.set(incoming.id, newId); addedAccounts++;
+    }
+  }
+  // Movimientos: se enlazan a la cuenta fusionada y se deduplican por cuenta+fecha+descripción+monto.
+  const txSig = (t) => `${t.accountId}|${t.date}|${t.description}|${t.amount}`;
+  const existingTx = new Set(current.transactions.map(txSig));
+  for (const incoming of backup.transactions || []) {
+    if (!incoming || !incoming.accountId || !incoming.date || !Number.isFinite(incoming.amount)) continue;
+    const newAccountId = acctIdMap.get(incoming.accountId) || incoming.accountId;
+    const copy = { ...incoming, accountId: newAccountId };
+    if (!current.accounts.some((a) => a.id === copy.accountId)) continue;
+    if (existingTx.has(txSig(copy))) continue;
+    if (current.transactions.some((t) => t.id === copy.id)) copy.id = `tx-${crypto.randomUUID()}`;
+    current.transactions.push(copy); existingTx.add(txSig(copy)); addedTransactions++;
+  }
   await replaceAll({
     appMode: 'real',
     cards: current.cards,
     statements: current.statements,
     events: current.events,
+    accounts: current.accounts,
+    transactions: current.transactions,
   });
-  return { addedCards, addedStatements, addedEvents };
+  return { addedCards, addedStatements, addedEvents, addedAccounts, addedTransactions };
 }
 
 function getVal(st, key) {

@@ -1,7 +1,7 @@
 {
   "name": "Mi Semana — Tu deuda, en claro",
   "short_name": "Mi Semana",
-  "description": "Finanzas automáticas desde tus estados de cuenta. Tu deuda de tarjetas de crédito y tu plan semanal de pagos, sin capturar nada.",
+  "description": "Finanzas automáticas desde tus estados de cuenta. Tu deuda, tu plan semanal de pagos y tu caja (ingreso, gastos y movimientos), sin capturar nada.",
   "lang": "es-MX",
   "dir": "ltr",
   "start_url": "./index.html",

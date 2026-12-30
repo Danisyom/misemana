@@ -69,9 +69,9 @@ const FIELD_PATTERNS = {
 const SERVICE_PATTERNS = [
   { kind: 'smartfit', re: /smart\s*fit|smartfit/i, name: () => 'Smart Fit' },
   { kind: 'seguro', re: /\bseguros?\b|\bgnp\b|\bhdi\b|qu[aá]litas|\baxa\b|\bmapfre\b|\bzurich\b/i, name: (line) => (/moto/i.test(line) ? 'Seguro de moto' : 'Seguro') },
-  { kind: 'streaming', re: /netflix|spotify|disney\+|hbo|prime\s+video|amazon\s*prime|amazonprimesub|apple\.com\/bill|icloud|google\s+one/i, name: (line) => {
-    const known = [/netflix/i, /spotify/i, /disney/i, /hbo/i, /prime|amazon/i, /apple/i, /icloud/i, /google/i];
-    const names = ['Streaming', 'Streaming', 'Streaming', 'Streaming', 'Amazon Prime', 'Apple', 'iCloud', 'Google One'];
+  { kind: 'streaming', re: /netflix|spotify|disney\+|hbo|prime\s+video|amazon\s*prime|amazonprimesub|apple\.com\/bill|icloud|google\s*\*?\s*one|elevenlabs/i, name: (line) => {
+    const known = [/netflix/i, /spotify/i, /disney/i, /hbo/i, /prime|amazon/i, /apple/i, /icloud/i, /google/i, /elevenlabs/i];
+    const names = ['Streaming', 'Streaming', 'Streaming', 'Streaming', 'Amazon Prime', 'Apple', 'iCloud', 'Google One', 'ElevenLabs'];
     const i = known.findIndex((r) => r.test(line));
     return i >= 0 ? names[i] : 'Suscripción';
   } },
@@ -89,8 +89,12 @@ export function normalizeText(text) {
     .replace(/\b([A-Za-z]+)\s+([áéíóúüñÁÉÍÓÚÜÑ])\s+([A-Za-z]+)\b/g, (full, a, acc, b) => {
       const first = a.length;
       const last = b.length;
-      const safeShort = first === 1 ? !/^[aeouy]$/i.test(a) : first === 2 && !/^(de|la|el|en|un|mi|tu|su|lo|al|es|se|no|si|ya|ni|da|ve)$/i.test(a);
-      if (last === 1 || (safeShort && last >= 2)) return a + acc + b;
+      const stop = /^(?:de|la|el|en|un|una|unos|unas|los|las|del|al|mi|mis|tu|tus|su|sus|lo|es|son|se|no|si|ya|ni|da|ve|con|por|para|que|como|mas|menos|este|esta|estos|estas|ese|esa|esos|esas|entre|sobre|sin|hasta|desde|cuando|donde)$/i.test(a);
+      const safeShort = first === 1 ? !/^[aeouy]$/i.test(a) : first === 2 && !stop;
+      // El acento va dentro de una palabra cuya continuación empieza como sílaba
+      // ("Dep ó sitos" → "Depósitos", "metodolog í as" → "metodologías").
+      const suffixLooksLikeWord = /^[bcdfghjklmnpqrstvwxyz][aeiouáéíóú]/i.test(b) || /^[aeiouáéíóú]/i.test(b);
+      if (last === 1 || (safeShort && last >= 2) || (!stop && suffixLooksLikeWord)) return a + acc + b;
       return full;
     })
     .replace(/(^|\s)([áéíóúüñÁÉÍÓÚÜÑ])\s+([A-Za-z]+)/g, '$1$2$3')
@@ -264,6 +268,8 @@ export function extractLast4(text) {
     // "Número de tarjeta: 5555444433333905" (se toman los últimos 4) o
     // "Tarjeta titular: XXXXXXXXXXXX3905".
     /(?:n[uú]mero\s+de\s+tarjeta|tarjeta\s+titular|tarjeta(?:\s+nu)?(?:\s+de\s+cr[eé]dito)?|terminaci[oó]n)\s*[:\-]?\s*(?:[*xX•·]{2,}\s*)?(\d{4,19})(?!\d)/i,
+    // "Número de tarjeta: XXXX-XXXX-XXXX-6685" (Nu enmascara con guiones).
+    /(?:[xX*•·]{2,}[\s-]*){2,}(\d{4})(?!\d)/,
     /(?:[*xX•·]{2,}\s*)(\d{4})(?!\d)/,
     /(?:n[uú]mero\s+de\s+cuenta|cuenta)\s*[:\-]?\s*(?:[*xX•·]{2,}\s*)?(\d{4,19})(?!\d)/i,
   ];
@@ -596,10 +602,10 @@ export function parseStatementText(rawText, opts = {}) {
   }
   const bankInfo = detectBank(text);
   if (!bankInfo) {
-    return fail('unsupported_bank', 'No reconocí el banco de este estado. En la Fase 1A leemos Nu y BBVA de crédito.', { bank: null });
+    return fail('unsupported_bank', 'No reconocí el banco de este estado. Por ahora leo crédito de Nu y BBVA, y débito de BBVA, Banamex y Nu.', { bank: null });
   }
   if (!SUPPORTED_BANKS[bankInfo.code]) {
-    return fail('unsupported_bank', `Detecté ${bankInfo.name}. En la Fase 1A leemos Nu y BBVA de crédito; ${bankInfo.name} llega en la Fase 1B.`, { bank: bankInfo });
+    return fail('unsupported_bank', `Detecté ${bankInfo.name}. Por ahora leo crédito de Nu y BBVA, y débito de BBVA, Banamex y Nu.`, { bank: bankInfo });
   }
 
   const fields = {};
@@ -634,6 +640,26 @@ export function parseStatementText(rawText, opts = {}) {
   for (const key of amountFields) {
     const r = findLabeled(lines, FIELD_PATTERNS[key], 'amount', { skip: skipByField[key] });
     if (r) fields[key] = field(r.value, 'leido', r.label, r.line);
+  }
+  // Nu parte la etiqueta "Pago mínimo + compras y cargos diferidos a meses" en
+  // varias líneas (con una nota al pie en medio). Recuperamos su monto si hace falta.
+  if (!fields.minimumPlusDeferred) {
+    const idx = lines.findIndex((l) => /pago\s+m[ií]nimo\s*\+\s*(?:compras\s+y|cargos?\s+a\s+meses|diferidos?)/i.test(l));
+    if (idx >= 0) {
+      const windowText = lines.slice(idx, idx + 4).join(' ');
+      const m = /pago\s+m[ií]nimo\s*\+[\s\S]*?\$\s*([\d,]+\.\d{2})/i.exec(windowText);
+      if (m) fields.minimumPlusDeferred = field(parseAmount(m[1]), 'leido', 'Pago mínimo + diferidos a meses', `${lines[idx]} …`);
+    }
+  }
+  // El "Saldo deudor total" impreso por Nu puede venir en $0.00 aunque el
+  // desglose (saldo de cargos regulares + saldo a meses) no sea cero. Si no
+  // coincide, usamos la suma del propio estado y lo marcamos como calculado.
+  if (fields.totalDebt && fields.statementBalance) {
+    const printed = fields.totalDebt.value;
+    const computed = round2((fields.statementBalance.value || 0) + (fields.msiBalance?.value || 0));
+    if (typeof printed === 'number' && Math.abs(printed - computed) > 0.01) {
+      fields.totalDebt = field(computed, 'calculado', 'Saldo deudor total (calculado)', `El estado muestra ${printed.toFixed(2)}; la suma de saldo de cargos regulares + saldo a meses es ${computed.toFixed(2)}.`);
+    }
   }
   // "Total a pagar" fallback for statement balance.
   if (!fields.statementBalance) {
@@ -934,5 +960,428 @@ export function buildPaymentPlan(statements, todayISO) {
     updatedAt: todayISO,
     cards,
     goals: { current: buildGoal('current'), noInterest: buildGoal('noInterest') },
+  };
+}
+
+// ---------- Estados de débito y actividad de caja (Fase 1B) ----------
+
+export const DEBIT_PARSER_VERSION = '1b-0.1';
+const DEBIT_BANKS = { bbva: 'BBVA', banamex: 'Banamex', nu: 'Nu' };
+const MONTHS_UPPER = { ENE: 1, FEB: 2, MAR: 3, ABR: 4, MAY: 5, JUN: 6, JUL: 7, AGO: 8, SEP: 9, OCT: 10, NOV: 11, DIC: 12 };
+
+export const DEBIT_CATEGORY_LABELS = {
+  income: 'Ingreso',
+  transfer_in: 'Transferencia recibida',
+  transfer_out: 'Transferencia enviada',
+  card_payment: 'Pago a tarjeta',
+  purchase: 'Compra',
+  withdrawal: 'Retiro de efectivo',
+  fee: 'Comisión',
+  other_income: 'Otro ingreso',
+  other: 'Movimiento',
+};
+
+/** ¿El PDF es un estado de crédito o de débito? Se decide por su formato. */
+export function detectStatementKind(rawText) {
+  const t = normalizeText(rawText);
+  if (/Cuenta Nu\s*:/i.test(t) && /Detalle de movimientos en tu cuenta/i.test(t)) return 'debit';
+  if (/Libret[oó]n\s+B[aá]sico\s+Cuenta\s+Digital/i.test(t) && /Detalle de Movimientos Realizados/i.test(t)) return 'debit';
+  if (/DETALLE DE OPERACIONES/i.test(t) && /RESUMEN GENERAL/i.test(t) && /(?:MiCuenta|Banamex)/i.test(t)) return 'debit';
+  if (/Tarjeta de Cr[eé]dito Nu/i.test(t) || (/Nubank/i.test(t) && /Pago para no generar intereses/i.test(t))) return 'credit';
+  if (/BBVA/i.test(t) && /(?:Pago para no generar intereses|TARJETA AZUL BBVA|L[ií]mite de cr[eé]dito)/i.test(t)) return 'credit';
+  return null;
+}
+
+function inferYearForMonth(month, cutISO) {
+  const cy = Number(String(cutISO || '').slice(0, 4)) || new Date().getFullYear();
+  const cm = Number(String(cutISO || '').slice(5, 7)) || 12;
+  if (month - cm > 6) return cy - 1;
+  if (cm - month > 6) return cy + 1;
+  return cy;
+}
+
+function incomeMetaFor(description, amount) {
+  if (!(amount > 0)) return null;
+  const d = stripAccents(String(description || '')).toUpperCase();
+  if (/PAGO RECIBIDO DE BANORTE POR ORDEN/.test(d)) return { key: 'banorte-nomina', label: 'Pago recibido de Banorte' };
+  if (/\bNOMINA\b|PAGO DE NOMINA/.test(d)) return { key: 'nomina', label: 'Nómina' };
+  return null;
+}
+
+/** Clasifica un movimiento de débito por su descripción y su signo. */
+export function classifyDebitMovement(description, amount, bank) {
+  const d = stripAccents(String(description || '')).toUpperCase();
+  if (/PAGO (?:A TU )?TARJETA DE CREDITO|PAGO TDC/.test(d)) return 'card_payment';
+  if (amount > 0 && /(?:PAGO RECIBIDO DE BANORTE|NOMINA|PAGO DE NOMINA)/.test(d)) return 'income';
+  if (amount < 0 && /GOBIERNO|TESORERIA|PREDIAL|TENENCIA/.test(d)) return 'purchase'; // pago a gobierno: gasto, no transferencia
+  if (amount < 0 && /(?:PAGO INTERBANCARIO A|SPEI ENVIADO|PAGO CUENTA DE TERCERO|TRANSFERENCIA)/.test(d)) return 'transfer_out';
+  if (amount > 0 && /(?:SPEI RECIBIDO|TRANSFERENCIA INTERBANCARIA|PAGO RECIBIDO|DEPOSITO|ABONO|PAGO CUENTA DE TERCERO|TRANSFERENCIA)/.test(d)) return 'transfer_in';
+  if (amount < 0 && /(?:RETIRO|DISP(?:OSICION)?.*(?:EFVO|EFECTIVO|CAJERO)|CAJERO)/.test(d)) return 'withdrawal';
+  if (amount < 0 && /(?:COMISION|ANUALIDAD)/.test(d)) return 'fee';
+  if (amount < 0) return 'purchase';
+  if (amount > 0) return 'other_income';
+  return 'other';
+}
+
+/** Categoría automática de un gasto (para el resumen de caja). */
+export function categoryForMovement(description) {
+  const d = stripAccents(String(description || '')).toUpperCase();
+  if (/OXXO|WAL\s*MART|WALMART|BODEGA|SUPER|LEY|SORIANA|CHEDRAUI|RAPPI|DIDI|MERCADO|TIENDA|TDA|LA COMER|COSTCO|SAMS/.test(d)) return 'supermercado';
+  if (/CAFE|TAQUER|REST|COMIDA|PIZZA|BURGER|POLLO|SUSHI|STARBUCKS|LUNARIV/.test(d)) return 'comida';
+  if (/GAS|GASOLIN|UBER|TAXI|ESTACION|CASETA|AUTOBUS|METRO|TRANSPORTE/.test(d)) return 'transporte';
+  if (/APPLE|GOOGLE|ELEVENLABS|NETFLIX|SPOTIFY|TELMEX|IZZI|TOTALPLAY|INTERNET|TELEFON|CLARO|AT&T|AMAZON|PRIME/.test(d)) return 'servicios';
+  if (/SEGURO|SEGBBVA|GNP|QUAILITAS|AXA|MAPFRE|ZURICH|HDI/.test(d)) return 'seguro';
+  if (/GOBIERNO|TESORERIA|PREDIAL|TENENCIA/.test(d)) return 'gobierno';
+  if (/FARMACIA|SIMILARES|SALUD|HOSPITAL|DOCTOR|CONSULTORIO/.test(d)) return 'salud';
+  if (/SMART\s*FIT|SMARTFIT|GIMNASIO/.test(d)) return 'gimnasio';
+  if (/HOGAR|MUEBLE|FERRETERIA|HOMEDEPOT|IKEA/.test(d)) return 'hogar';
+  return 'otros';
+}
+
+function decorateMovement(m) {
+  const incomeMeta = incomeMetaFor(m.description, m.amount);
+  return {
+    ...m,
+    categoryLabel: DEBIT_CATEGORY_LABELS[m.category] || 'Movimiento',
+    subcategory: ['purchase', 'withdrawal'].includes(m.category) ? categoryForMovement(m.description) : null,
+    ...(incomeMeta ? { incomeKey: incomeMeta.key, incomeLabel: incomeMeta.label } : {}),
+  };
+}
+
+function buildDebitResult({ bankCode, product, last4, periodStart, periodEnd, cutDate, openingBalance, closingBalance, totalIn, totalOut, movements, issues = [] }) {
+  const clean = (movements || []).filter((m) => m && m.date && Number.isFinite(m.amount));
+  // Más recientes primero para mostrar; las sumas no dependen del orden.
+  const ordered = clean.map((m, i) => ({ ...m, _i: i }))
+    .sort((a, b) => String(b.date).localeCompare(String(a.date)) || b._i - a._i)
+    .map(({ _i, ...m }) => decorateMovement(m));
+  const sumIn = round2(ordered.filter((m) => m.amount > 0).reduce((s, m) => s + m.amount, 0));
+  const sumOut = round2(ordered.filter((m) => m.amount < 0).reduce((s, m) => s + Math.abs(m.amount), 0));
+  if (totalIn != null && Math.abs(sumIn - totalIn) > 0.05) issues.push({ field: 'totalIn', message: `La suma de abonos detectados (${sumIn.toFixed(2)}) no coincide con el total del estado (${totalIn.toFixed(2)}).` });
+  if (totalOut != null && Math.abs(sumOut - totalOut) > 0.05) issues.push({ field: 'totalOut', message: `La suma de cargos detectados (${sumOut.toFixed(2)}) no coincide con el total del estado (${totalOut.toFixed(2)}).` });
+  return {
+    ok: true, kind: 'debit', parserVersion: DEBIT_PARSER_VERSION,
+    bank: { code: bankCode, name: DEBIT_BANKS[bankCode] || bankCode },
+    account: { kind: 'debit', bank: bankCode, last4: last4 || null, product: product || 'Cuenta de débito' },
+    periodStart, periodEnd, cutDate,
+    openingBalance, closingBalance, totalIn, totalOut,
+    movements: ordered,
+    summary: { count: ordered.length, inCount: ordered.filter((m) => m.amount > 0).length, outCount: ordered.filter((m) => m.amount < 0).length, sumIn, sumOut },
+    issues,
+  };
+}
+
+// --- BBVA: Libretón / Cuenta Digital. CARGOS y ABONOS vienen en columnas; usamos la x del texto. ---
+function parseBbvaDebit(text, layout, referenceYear) {
+  const flat = normalizeText(text);
+  const cutM = /Fecha de Corte\s+(\d{2}\/\d{2}\/\d{4})/i.exec(flat);
+  const perM = /Periodo\s+DEL\s+(\d{2}\/\d{2}\/\d{4})\s+AL\s+(\d{2}\/\d{2}\/\d{4})/i.exec(flat);
+  const cutDate = cutM ? parseDate(cutM[1], { referenceYear }) : (perM ? parseDate(perM[2], { referenceYear }) : null);
+  const periodStart = perM ? parseDate(perM[1], { referenceYear }) : null;
+  const periodEnd = perM ? parseDate(perM[2], { referenceYear }) : null;
+  const acctM = /No\.\s*de\s*Cuenta\s+(\d{6,})/i.exec(flat);
+  const last4 = acctM ? acctM[1].slice(-4) : null;
+  const openingM = /Saldo Anterior\s+([\d,]+\.\d{2})/i.exec(flat);
+  const closingM = /Saldo Final\s+([\d,]+\.\d{2})/i.exec(flat);
+  const inM = /Dep[oó]sitos\s*\/\s*Abonos\s*\(\+\)\s+(?:\d+\s+)?([\d,]+\.\d{2})/i.exec(flat);
+  const outM = /Retiros\s*\/\s*Cargos\s*\(-\)\s+(?:\d+\s+)?([\d,]+\.\d{2})/i.exec(flat);
+  const issues = [];
+  const movements = [];
+  const dateCellRe = /^(\d{1,2})\/([A-Z]{3})$/;
+  if (!layout || !layout.length) issues.push({ field: 'layout', message: 'No pude leer las columnas de cargos y abonos de este estado de BBVA.' });
+  for (const pageRows of layout || []) {
+    for (const row of pageRows || []) {
+      const cells = (row.items || []).map((it) => ({ x: it.x, s: String(it.str || '').trim() })).filter((c) => c.s);
+      if (!cells.length) continue;
+      const d0 = dateCellRe.exec(cells.find((c) => c.x < 40)?.s || '');
+      if (!d0) continue;
+      const d1 = cells.find((c) => c.x >= 40 && c.x < 100 && dateCellRe.test(c.s));
+      if (!d1) continue;
+      const mo = MONTHS_UPPER[d0[2]];
+      if (!mo) continue;
+      const desc = cells.filter((c) => c.x >= 100 && c.x < 360).map((c) => c.s).join(' ').replace(/\s+/g, ' ').trim();
+      if (!desc) continue;
+      let amount = null;
+      let balance = null;
+      for (const c of cells) {
+        if (!/^-?[\d,]+\.\d{2}$/.test(c.s)) continue;
+        if (c.x >= 360 && c.x < 422 && amount == null) amount = -Math.abs(parseAmount(c.s)); // CARGOS
+        else if (c.x >= 422 && c.x < 476 && amount == null) amount = Math.abs(parseAmount(c.s)); // ABONOS
+        else if (c.x >= 476 && c.x < 540 && balance == null) balance = parseAmount(c.s); // SALDO OPERACIÓN
+      }
+      if (amount == null || !Number.isFinite(amount)) continue;
+      const year = inferYearForMonth(mo, cutDate || periodEnd || `${referenceYear}-12-31`);
+      const date = makeISO(year, mo, Number(d0[1]));
+      if (!date) continue;
+      const category = classifyDebitMovement(desc, amount, 'bbva');
+      movements.push({
+        date, description: desc, amount: round2(amount), balance,
+        category,
+        sourceLine: redactLine(`${d0[1]}/${d0[2]} ${desc} ${amount < 0 ? '-' : '+'}$${Math.abs(amount).toFixed(2)}`),
+      });
+    }
+  }
+  return buildDebitResult({
+    bankCode: 'bbva', product: 'Libretón Básico Cuenta Digital', last4,
+    periodStart, periodEnd, cutDate,
+    openingBalance: openingM ? parseAmount(openingM[1]) : null,
+    closingBalance: closingM ? parseAmount(closingM[1]) : null,
+    totalIn: inM ? parseAmount(inM[1]) : null,
+    totalOut: outM ? parseAmount(outM[1]) : null,
+    movements, issues,
+  });
+}
+
+// --- Banamex: MiCuenta. Concepto en varias líneas y al final "monto saldo". ---
+function cleanBanamexDescription(raw) {
+  let s = String(raw || '').replace(/\s+/g, ' ');
+  s = s.replace(/\s*[\d,]+\.\d{2}\s+[\d,]+\.\d{2}\s*$/, '').trim();
+  s = s.replace(/\s+(?:CTA\.|CLAVE|RASTREO|REF\.|SU REF|MISMO DIA).*$/i, '').trim();
+  s = s.replace(/\s+\d{5,}.*$/, '').trim();
+  s = s.replace(/\(DATO NO VERIFICADO POR ESTA INSTITUCION\)/ig, '').replace(/\s+/g, ' ').trim();
+  return s.slice(0, 180);
+}
+
+function parseBanamexDebit(text, referenceYear) {
+  const flat = normalizeText(text);
+  const lines = linesFromText(flat);
+  const cutM = /ESTADO DE CUENTA AL\s+(\d{1,2})\s+DE\s+([A-ZÁÉÍÓÚ]+)\s+DE\s+(\d{4})/i.exec(flat);
+  let cutDate = null;
+  if (cutM) {
+    const mo = MONTHS[stripAccents(cutM[2]).toLowerCase()];
+    if (mo) cutDate = makeISO(Number(cutM[3]), mo, Number(cutM[1]));
+  }
+  const perM = /RESUMEN DEL\s+(\d{2}\/[A-Z]{3}\/\d{4})\s+AL\s+(\d{2}\/[A-Z]{3}\/\d{4})/i.exec(flat);
+  const periodStart = perM ? parseDate(perM[1], { referenceYear }) : null;
+  const periodEnd = perM ? parseDate(perM[2], { referenceYear }) : null;
+  const clabeM = /CLABE Interbancaria\s+(\d{18})/i.exec(flat);
+  const last4 = clabeM ? clabeM[1].slice(-4) : null;
+  const openingM = /Saldo Anterior\s+\$([\d,]+\.\d{2})/i.exec(flat);
+  const depositsM = /\(\+\)\s*\d+\s*Dep[oó]sitos\s+\$([\d,]+\.\d{2})/i.exec(flat);
+  const withdrawalsM = /\(\s*-\s*\)\s*\d+\s*Retiros\s+\$([\d,]+\.\d{2})/i.exec(flat);
+  const closingM = /SALDO AL\s+\d{1,2}\s+DE\s+[A-Z]+\s+DE\s+\d{4}\s+\$([\d,]+\.\d{2})/i.exec(flat);
+  const opening = openingM ? parseAmount(openingM[1]) : null;
+  let prevBalance = opening;
+  const startIdx = lines.findIndex((l) => /^DETALLE DE OPERACIONES/i.test(l));
+  const endIdx = startIdx >= 0 ? lines.findIndex((l, i) => i > startIdx && /^GRAFICO TRANSACCIONAL/i.test(l)) : -1;
+  const slice = startIdx >= 0 ? lines.slice(startIdx + 1, endIdx > -1 ? endIdx : lines.length) : [];
+  const skipRe = /^(?:ESTADO DE CUENTA AL|CLIENTE:|Registro Federal|Página:|Centro de Atenci|Ciudad de México:|Resto del país:|000191\.|DETALLE DE OPERACIONES|FECHA CONCEPTO|GRAFICO TRANSACCIONAL|\(Saldo Inicial|“Este documento)/i;
+  const monthRe = /^(\d{2})\s+([A-Z]{3})\s+(.*)$/;
+  const issues = [];
+  const movements = [];
+  let current = null;
+  for (const line of slice) {
+    if (!line || skipRe.test(line)) continue;
+    const dm = monthRe.exec(line);
+    const mo = dm ? MONTHS_UPPER[dm[2]] : null;
+    if (dm && mo) {
+      current = { day: Number(dm[1]), month: mo, parts: [dm[3]] };
+    } else if (current) {
+      current.parts.push(line);
+    } else continue;
+    if (/^\d{2}\s+[A-Z]{3}\s+SALDO ANTERIOR/i.test(line)) { current = null; continue; }
+    const am = /([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s*$/.exec(line);
+    if (!am) continue;
+    const rawParts = current.parts.slice();
+    const desc = cleanBanamexDescription(rawParts.join(' '));
+    // Si la línea de cierre solo trae importes, no la usamos como descripción;
+    // si trae texto (p. ej. "interbancaria MISMO DIA 300.00 502.00"), se conserva.
+    let amount = parseAmount(am[1]);
+    let newBal = parseAmount(am[2]);
+    if (amount == null || newBal == null) { current = null; continue; }
+    let signed = null;
+    if (prevBalance != null) {
+      const delta = round2(newBal - prevBalance);
+      if (Math.abs(delta - amount) <= 0.011) signed = amount;
+      else if (Math.abs(delta + amount) <= 0.011) signed = -amount;
+      else if (Math.abs(delta) <= 0.005) { prevBalance = newBal; current = null; continue; } // exención / sin cambio real
+    }
+    if (signed == null) {
+      const txt = rawParts.join(' ');
+      signed = /PAGO RECIBIDO|DEP[OÓ]SITO|ABONO|TRANSFERENCIA RECIBIDA/i.test(txt) ? amount : -amount;
+      issues.push({ field: 'movement', message: `No pude verificar el saldo de un movimiento del ${current.day}/${String(current.month).padStart(2, '0')}; lo clasifiqué por su descripción.` });
+    }
+    const year = inferYearForMonth(current.month, cutDate || periodEnd || `${referenceYear}-12-31`);
+    const date = makeISO(year, current.month, current.day);
+    if (date) {
+      movements.push({
+        date, description: desc, amount: round2(signed), balance: newBal,
+        category: classifyDebitMovement(desc, signed, 'banamex'),
+        sourceLine: redactLine(`${current.day}/${String(current.month).padStart(2, '0')} ${desc} ${signed < 0 ? '-' : '+'}$${Math.abs(signed).toFixed(2)}`),
+      });
+    }
+    prevBalance = newBal;
+    current = null;
+  }
+  return buildDebitResult({
+    bankCode: 'banamex', product: 'MiCuenta', last4,
+    periodStart, periodEnd, cutDate,
+    openingBalance: opening,
+    closingBalance: closingM ? parseAmount(closingM[1]) : null,
+    totalIn: depositsM ? parseAmount(depositsM[1]) : null,
+    totalOut: withdrawalsM ? parseAmount(withdrawalsM[1]) : null,
+    movements, issues,
+  });
+}
+
+// --- Nu: Cuenta Nu. Movimientos de una línea con signo explícito. ---
+function parseNuDebit(text, referenceYear) {
+  const flat = normalizeText(text);
+  const lines = linesFromText(flat);
+  const acctM = /Cuenta Nu:\s*(\d{6,})/i.exec(flat);
+  const last4 = acctM ? acctM[1].slice(-4) : null;
+  const perM = /Periodo:\s*del\s+(\d{1,2})\s+al\s+(\d{1,2})\s+([A-Za-zÁÉÍÓÚáéíóú]+)\s+(\d{4})/i.exec(flat);
+  let periodStart = null; let periodEnd = null;
+  if (perM) {
+    const mo = MONTHS[stripAccents(perM[3]).toLowerCase()];
+    if (mo) { periodStart = makeISO(Number(perM[4]), mo, Number(perM[1])); periodEnd = makeISO(Number(perM[4]), mo, Number(perM[2])); }
+  }
+  const openingM = /Saldo inicial\s+\$([\d,]+\.\d{2})/i.exec(flat);
+  const closingM = /Saldo al generar este estado de cuenta\s+\$([\d,]+\.\d{2})/i.exec(flat) || /Saldo final\s+\$?([\d,]+\.\d{2})/i.exec(flat);
+  const inM = /Dep[oó]sitos\s*\+\s*\$([\d,]+\.\d{2})/i.exec(flat);
+  const outM = /Gastos\s*-\s*\$([\d,]+\.\d{2})/i.exec(flat);
+  const movements = [];
+  for (const line of lines) {
+    const m = /^(\d{2})\s+([A-Z]{3})\s+(\d{4})\s+(.+?)\s+([+-])\s*\$\s*([\d,]+\.\d{2})\s*$/.exec(line);
+    if (!m) continue;
+    const mo = MONTHS_UPPER[m[2]];
+    if (!mo) continue;
+    const date = makeISO(Number(m[3]), mo, Number(m[1]));
+    const amount = (m[5] === '-' ? -1 : 1) * parseAmount(m[6]);
+    if (!date || amount == null) continue;
+    const desc = m[4].replace(/\s+/g, ' ').trim();
+    movements.push({
+      date, description: desc, amount: round2(amount), balance: null,
+      category: classifyDebitMovement(desc, amount, 'nu'),
+      sourceLine: redactLine(line),
+    });
+  }
+  return buildDebitResult({
+    bankCode: 'nu', product: 'Cuenta Nu', last4,
+    periodStart, periodEnd, cutDate: periodEnd,
+    openingBalance: openingM ? parseAmount(openingM[1]) : null,
+    closingBalance: closingM ? parseAmount(closingM[1]) : null,
+    totalIn: inM ? parseAmount(inM[1]) : null,
+    totalOut: outM ? parseAmount(outM[1]) : null,
+    movements, issues: [],
+  });
+}
+
+/** Parsea un estado de débito (BBVA Libretón/Cuenta Digital, Banamex MiCuenta o Cuenta Nu). */
+export function parseDebitStatementText(rawText, opts = {}) {
+  const text = normalizeText(rawText);
+  const referenceYear = opts.referenceYear || new Date().getFullYear();
+  if (!text || text.length < 20) {
+    return { ok: false, error: { code: 'insufficient_text', message: 'El PDF no contiene texto suficiente para leerlo. Puede ser una imagen escaneada o un PDF vacío.' }, parserVersion: DEBIT_PARSER_VERSION };
+  }
+  let res = null;
+  if (/Cuenta Nu\s*:/i.test(text) && /Detalle de movimientos en tu cuenta/i.test(text)) res = parseNuDebit(text, referenceYear);
+  else if (/Libret[oó]n\s+B[aá]sico\s+Cuenta\s+Digital/i.test(text) && /Detalle de Movimientos Realizados/i.test(text)) res = parseBbvaDebit(text, opts.layout, referenceYear);
+  else if (/DETALLE DE OPERACIONES/i.test(text) && /RESUMEN GENERAL/i.test(text)) res = parseBanamexDebit(text, referenceYear);
+  if (!res) {
+    return { ok: false, error: { code: 'unsupported_debit', message: 'No reconocí este formato de estado de débito. Por ahora leo BBVA (Libretón/Cuenta Digital), Banamex (MiCuenta) y Nu (Cuenta Nu).' }, parserVersion: DEBIT_PARSER_VERSION };
+  }
+  if (!res.movements || !res.movements.length) {
+    return { ok: false, error: { code: 'debit_no_movements', message: 'Leí el estado, pero no encontré movimientos. Puede ser un formato nuevo o un PDF sin texto seleccionable.' }, parserVersion: DEBIT_PARSER_VERSION, bank: res.bank, account: res.account };
+  }
+  return res;
+}
+
+function startOfWeekISO(iso) {
+  const d = new Date(`${iso}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return iso;
+  const dow = (d.getUTCDay() + 6) % 7; // lunes = 0
+  return addDaysISO(iso, -dow);
+}
+
+/**
+ * Analiza la actividad de las cuentas de débito importadas:
+ *  - enlaza transferencias internas (salida de una cuenta + entrada de otra);
+ *  - detecta ingreso semanal recurrente (solo depósitos con patrón, p. ej. Banorte);
+ *  - separa gastos con débito/efectivo, pagos a tarjetas y transferencias;
+ *  - trabaja con los últimos 30 días hasta el movimiento más reciente.
+ */
+export function analyzeDebitActivity(transactions, accounts, { todayISO = null } = {}) {
+  const txs = (transactions || []).map((t) => ({ ...t, internal: false, transferGroup: null }));
+  const outs = txs.filter((t) => t.amount < -0.005 && t.category === 'transfer_out');
+  const ins = txs.filter((t) => t.amount > 0.005 && t.category === 'transfer_in');
+  const used = new Set();
+  for (const o of outs) {
+    let best = null;
+    for (const i of ins) {
+      if (used.has(i.id) || i.accountId === o.accountId) continue;
+      if (Math.abs(Math.abs(o.amount) - i.amount) > 0.01) continue;
+      const dd = Math.abs(Date.parse(`${o.date}T00:00:00Z`) - Date.parse(`${i.date}T00:00:00Z`)) / 86400000;
+      if (!Number.isFinite(dd) || dd > 3) continue;
+      if (!best || dd < best.dd) best = { i, dd };
+    }
+    if (best) {
+      const gid = `tr-${o.id}`;
+      o.internal = true; o.transferGroup = gid;
+      best.i.internal = true; best.i.transferGroup = gid;
+      used.add(best.i.id); used.add(o.id);
+    }
+  }
+  const dates = txs.map((t) => t.date).filter(Boolean).sort();
+  const windowEnd = dates.length ? dates[dates.length - 1] : todayISO;
+  const windowStart = windowEnd ? addDaysISO(windowEnd, -29) : null;
+  const win = txs.filter((t) => !windowEnd || (t.date >= windowStart && t.date <= windowEnd));
+  // Ingreso recurrente: solo movimientos categoría "income" (patrón Banorte/nómina).
+  const incomeMap = new Map();
+  for (const t of win) {
+    if (t.category !== 'income' || t.amount <= 0) continue;
+    const key = t.incomeKey || 'ingreso';
+    if (!incomeMap.has(key)) incomeMap.set(key, { key, label: t.incomeLabel || 'Ingreso recurrente', weeks: new Map(), lastDate: null, count: 0 });
+    const g = incomeMap.get(key);
+    const wk = startOfWeekISO(t.date);
+    g.weeks.set(wk, round2((g.weeks.get(wk) || 0) + t.amount));
+    g.count += 1;
+    if (!g.lastDate || t.date > g.lastDate) g.lastDate = t.date;
+  }
+  const incomeGroups = [];
+  for (const g of incomeMap.values()) {
+    const vals = [...g.weeks.values()];
+    if (g.weeks.size < 2) continue; // un solo depósito no es patrón
+    const low = Math.min(...vals); const high = Math.max(...vals);
+    if (high > low * 1.35) continue; // monto demasiado variable: no lo usamos como ingreso fijo
+    incomeGroups.push({ key: g.key, label: g.label, weeks: g.weeks.size, low: round2(low), high: round2(high), amount: round2(low), lastDate: g.lastDate, count: g.count });
+  }
+  incomeGroups.sort((a, b) => b.amount - a.amount);
+  const income = incomeGroups.length ? {
+    amount: round2(incomeGroups.reduce((s, g) => s + g.amount, 0)),
+    low: round2(incomeGroups.reduce((s, g) => s + g.low, 0)),
+    high: round2(incomeGroups.reduce((s, g) => s + g.high, 0)),
+    weeks: Math.max(...incomeGroups.map((g) => g.weeks)),
+    groups: incomeGroups,
+    lastDate: incomeGroups.map((g) => g.lastDate).sort().pop(),
+    label: incomeGroups[0].label,
+  } : null;
+  const sumBy = (pred) => round2(win.filter(pred).reduce((s, t) => s + Math.abs(t.amount), 0));
+  const countBy = (pred) => win.filter(pred).length;
+  const byCatMap = new Map();
+  for (const t of win) {
+    if (t.category !== 'purchase') continue;
+    const c = t.subcategory || 'otros';
+    byCatMap.set(c, round2((byCatMap.get(c) || 0) + Math.abs(t.amount)));
+  }
+  const byCategory = [...byCatMap.entries()].map(([category, amount]) => ({ category, amount })).sort((a, b) => b.amount - a.amount);
+  const internalOut = win.filter((t) => t.internal && t.amount < 0);
+  return {
+    windowStart, windowEnd,
+    incomeGroups, income,
+    otherIncome: round2(win.filter((t) => t.amount > 0 && !t.internal && t.category !== 'income').reduce((s, t) => s + t.amount, 0)),
+    otherIncomeCount: countBy((t) => t.amount > 0 && !t.internal && t.category !== 'income'),
+    spending: {
+      total: round2(sumBy((t) => t.category === 'purchase') + sumBy((t) => t.category === 'withdrawal') + sumBy((t) => t.category === 'fee')),
+      purchases: sumBy((t) => t.category === 'purchase'),
+      withdrawals: sumBy((t) => t.category === 'withdrawal'),
+      fees: sumBy((t) => t.category === 'fee'),
+      count: countBy((t) => ['purchase', 'withdrawal', 'fee'].includes(t.category)),
+      byCategory,
+    },
+    cardPayments: { total: sumBy((t) => t.category === 'card_payment'), count: countBy((t) => t.category === 'card_payment') },
+    internalTransfers: { total: round2(internalOut.reduce((s, t) => s + Math.abs(t.amount), 0)), count: internalOut.length },
+    otherTransfersOut: { total: sumBy((t) => t.category === 'transfer_out' && !t.internal), count: countBy((t) => t.category === 'transfer_out' && !t.internal) },
+    transactions: txs,
+    accountsCount: (accounts || []).length,
   };
 }

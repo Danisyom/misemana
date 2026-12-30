@@ -43,6 +43,26 @@ function itemsToLines(items) {
   }).filter(Boolean);
 }
 
+// Igual que itemsToLines, pero conserva la x de cada texto: los estados de
+// débito de BBVA traen CARGOS, ABONOS y SALDOS en columnas y sin la x no se
+// puede saber si un monto entró o salió.
+function itemsToRows(items) {
+  const rows = [];
+  for (const it of items) {
+    if (!it || typeof it.str !== 'string' || !it.str.trim()) continue;
+    const tr = it.transform || [1, 0, 0, 1, 0, 0];
+    const x = Number(tr[4]) || 0;
+    const y = Number(tr[5]) || 0;
+    const fontSize = Math.abs(Number(tr[3]) || it.height || 10) || 10;
+    const tolerance = Math.max(2, Math.min(4.5, fontSize * 0.35));
+    let row = rows.find((r) => Math.abs(r.y - y) <= tolerance);
+    if (!row) { row = { y, items: [] }; rows.push(row); }
+    row.items.push({ x, str: it.str });
+  }
+  rows.sort((a, b) => b.y - a.y);
+  return rows.map((r) => ({ y: r.y, items: r.items.sort((a, b) => a.x - b.x) }));
+}
+
 /**
  * Extrae texto de un PDF en memoria. Si está protegido, lanza un error
  * con nombre PasswordException (pdf.js) para que la app pida la contraseña.
@@ -77,13 +97,16 @@ export async function extractPdfText(arrayBuffer, { password } = {}) {
   }
   try {
     const pageTexts = [];
+    const layout = [];
     for (let p = 1; p <= pdf.numPages; p++) {
       const page = await pdf.getPage(p);
       const content = await page.getTextContent();
-      const lines = itemsToLines(content.items || []);
+      const items = content.items || [];
+      const lines = itemsToLines(items);
       pageTexts.push(lines.join('\n'));
+      layout.push(itemsToRows(items));
     }
-    return { text: pageTexts.join('\n'), pages: pdf.numPages };
+    return { text: pageTexts.join('\n'), pages: pdf.numPages, layout };
   } finally {
     try { await pdf.destroy(); } catch { /* noop */ }
   }

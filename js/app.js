@@ -5,7 +5,8 @@
 import {
   parseStatementText, summarizeStatement, aggregateRecurring, computeIssues,
   getField, formatSpanishDate, msiSummary, parseAmount, parseDate,
-  PARSER_VERSION, buildPaymentPlan,
+  PARSER_VERSION, buildPaymentPlan, detectStatementKind, parseDebitStatementText,
+  analyzeDebitActivity, DEBIT_CATEGORY_LABELS,
 } from './parser.js';
 import { buildDemoText, localISO } from './demo.js';
 import {
@@ -14,7 +15,7 @@ import {
 import { extractPdfText, isPasswordError } from './pdf-text.js';
 
 const PHASE = 'Fase 1B';
-const APP_VERSION = '0.3.0';
+const APP_VERSION = '0.4.0';
 const MONTHS_SHORT = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 
@@ -52,6 +53,7 @@ FIELD_NAMES.previousBalance = 'Saldo anterior';
 const MONEY_FIELD_KEYS = ['statementBalance', 'noInterestPayment', 'minimumPayment', 'minimumPlusDeferred', 'interest', 'iva', 'fees', 'payments', 'creditLimit', 'creditAvailable', 'totalDebt', 'msiBalance', 'previousBalance'];
 // Campos nuevos u opcionales: si el estado no los trae, no se muestran como "No encontrado".
 const OPTIONAL_FIELD_KEYS = new Set(['rate', 'previousBalance', 'minimumPlusDeferred', 'iva', 'creditAvailable', 'totalDebt', 'msiBalance']);
+const CASH_CAT_LABELS = { supermercado: 'Supermercado', comida: 'Comida y cafeterías', transporte: 'Transporte y gasolina', servicios: 'Servicios y suscripciones', seguro: 'Seguros', gobierno: 'Gobierno y trámites', salud: 'Salud', gimnasio: 'Gimnasio', hogar: 'Hogar', otros: 'Otros' };
 
 const ICONS = {
   situacion: '<path d="M3 12h4l2.5-7 4 14L16 12h5"/>',
@@ -77,6 +79,7 @@ const ICONS = {
   plus: '<path d="M12 5v14M5 12h14"/>',
   home: '<path d="M4 11l8-7 8 7v9a1 1 0 01-1 1h-5v-6h-4v6H5a1 1 0 01-1-1v-9z"/>',
   file: '<path d="M7 3h7l4 4v14H7z"/><path d="M14 3v4h4M10 12h5M10 16h5"/>',
+  wallet: '<path d="M4 7h15a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V6a2 2 0 012-2h11v3"/><path d="M16 13h.01"/>',
 };
 
 function icon(name, size = 20) {
@@ -144,6 +147,11 @@ function cardLabel(card) {
   const name = bankName(card.bank, card.bankName);
   return card.last4 ? `${name} •••• ${card.last4}` : `${name} (sin terminación detectada)`;
 }
+function accountLabel(a) {
+  if (!a) return 'Cuenta de débito';
+  const name = bankName(a.bank, a.bankName);
+  return `${name} débito ${a.last4 ? `•••• ${a.last4}` : '(sin terminación)'}`;
+}
 function tag(method) {
   const map = {
     leido: ['Leído', 'tag-leido', 'Dato leído directamente del estado de cuenta.'],
@@ -175,6 +183,8 @@ const state = {
   appMode: 'empty',
   cards: [],
   statements: [],
+  accounts: [],
+  transactions: [],
   events: [],
   route: { tab: 'situacion' },
   pending: null,
@@ -344,6 +354,8 @@ async function loadData() {
   state.appMode = data.appMode || 'empty';
   state.cards = data.cards || [];
   state.statements = data.statements || [];
+  state.accounts = data.accounts || [];
+  state.transactions = data.transactions || [];
   state.events = data.events || [];
 }
 async function addEvent(type, summary, detail = {}) {
@@ -474,6 +486,7 @@ function demoBanner() {
 function bottomNav(active = 'situacion') {
   const items = [
     ['situacion', 'Situación', 'situacion'],
+    ['caja', 'Caja', 'wallet'],
     ['plan', 'Plan', 'calendar'],
     ['deudas', 'Deudas', 'deudas'],
     ['memoria', 'Memoria', 'memoria'],
@@ -655,7 +668,7 @@ function renderEmpty() {
     <main class="page onboarding-page">
       <p class="eyebrow">Tu dinero, sin interrogatorios</p>
       <h1 class="display">Tu deuda,<br><em>en claro.</em></h1>
-      <p class="lede">Comparte un estado de cuenta de crédito en PDF. La app lo lee en tu teléfono y te muestra tu saldo real, tu próximo pago, tus MSI y lo que estás pagando de intereses. Sin capturar nada.</p>
+      <p class="lede">Comparte un estado de cuenta en PDF, de crédito o de débito. La app lo lee en tu teléfono y te muestra tu saldo real, tu próximo pago, tus MSI, lo que pagas de intereses, tu plan semanal de pagos y tu caja: ingreso, gastos y movimientos. Sin capturar nada.</p>
       <div class="onboard-card card">
         <div class="onboard-card-top"><span class="mini-label">Lo que la app va a leer por ti</span>${tag('leido')}</div>
         <div class="onboard-lines">
@@ -663,6 +676,8 @@ function renderEmpty() {
           <div><span>Próximo pago</span><strong>con fecha</strong></div>
           <div><span>MSI</span><strong>cuota X de Y</strong></div>
           <div><span>Intereses</span><strong>lo que pagas</strong></div>
+          <div><span>Débito</span><strong>ingreso y gastos</strong></div>
+          <div><span>Plan</span><strong>cuánto pagar</strong></div>
         </div>
         <div class="onboard-card-foot">${icon('spark', 16)} <span>Todo con su fuente, para que sepas de dónde salió cada cifra.</span></div>
       </div>
@@ -678,8 +693,8 @@ function renderEmpty() {
       </ul>
       <section class="phase-note card">
         <div class="eyebrow">${PHASE} · lo que ya hace</div>
-        <p>Lee estados de crédito de <strong>Nu y BBVA</strong> y arma tu situación de deuda y tu plan semanal de pagos: saldo, corte, pago, intereses, MSI, cargos recurrentes y cuánto pagar cada semana.</p>
-        <p class="muted">Lo siguiente: estados de débito, ingreso conservador, presupuesto automático y conciliación.</p>
+        <p>Lee estados de crédito de <strong>Nu y BBVA</strong> y de débito de <strong>BBVA, Banamex y Nu</strong>. Arma tu situación de deuda, tu plan semanal de pagos y tu caja: ingreso detectado, gastos, pagos a tarjetas y movimientos.</p>
+        <p class="muted">Lo siguiente: presupuesto semanal automático, contratos y conciliación fina.</p>
       </section>
       <p class="fineprint">¿Cómo consigo mi estado? En la app de tu banco: <em>Estado de cuenta → Descargar PDF</em>. Guárdalo y compártelo aquí. Si está protegido, te pediremos su contraseña solo para abrirlo.</p>
     </main>
@@ -812,13 +827,124 @@ function renderHome() {
     ${issuesBlock}
     <div class="phase-footer card">
       <div class="eyebrow">${PHASE} · siguiente paso</div>
-      <p>Ya tienes tu plan de pagos semanal con tus últimos estados. En lo que sigue de la Fase 1B llegan los estados de débito, tu ingreso conservador, el presupuesto automático de caja y la conciliación.</p>
+      <p>Ya tienes tu plan de pagos semanal y tu caja con ingreso detectado, gastos y movimientos. En lo que sigue de la Fase 1B llegan el presupuesto semanal automático, los contratos y la conciliación fina.</p>
     </div>`;
+}
+
+function renderCaja() {
+  const accounts = state.accounts || [];
+  const cf = analyzeDebitActivity(state.transactions || [], accounts, { todayISO: todayISO() });
+  const windowLabel = cf.windowStart && cf.windowEnd ? `${fmtDate(cf.windowStart)} – ${fmtDate(cf.windowEnd)}` : 'sin movimientos';
+  if (!accounts.length) {
+    return `<div class="page-heading">
+        <p class="eyebrow">Tu caja · ${PHASE}</p>
+        <h1 class="page-title">Tu dinero,<br><em>en claro.</em></h1>
+        <p class="page-sub">Ingresos, gastos y cuentas de débito detectados en tus PDFs. Sin capturar nada.</p>
+      </div>
+      <div class="empty-note">${icon('info', 18)}<span>Aún no has importado un estado de débito. Importa uno de <strong>BBVA (Libretón / Cuenta Digital)</strong>, <strong>Banamex (MiCuenta)</strong> o <strong>Nu (Cuenta Nu)</strong> y aquí verás tu ingreso, tus gastos y tus movimientos.</span></div>
+      <button type="button" class="btn btn-primary btn-block" data-action="import-pdf" style="margin-top:12px">${icon('upload', 18)} Importar estado de cuenta (PDF)</button>
+      <p class="fineprint">Los estados de débito se leen en tu teléfono, igual que los de crédito. El PDF no se guarda ni se sube.</p>`;
+  }
+  const inc = cf.income;
+  const incomeMain = inc ? fmtMoney(inc.amount) : 'No detectado';
+  const incomeNote = inc
+    ? `${inc.groups.map((g) => `${esc(g.label)}: ${fmtMoney(g.amount)} por semana en ${plural(g.weeks, 'semana', 'semanas')}`).join(' · ')}. Rango ${fmtMoney(inc.low)}–${fmtMoney(inc.high)}; último depósito ${fmtDate(inc.lastDate)}. Solo cuento depósitos con patrón recurrente; si no lo hay, no invento ingreso.`
+    : 'No detecté un ingreso recurrente (varias semanas con depósitos similares). No inventamos presupuesto: hace falta más de un estado de débito o un patrón más claro.';
+  const bullets = [];
+  if (inc) bullets.push(`${icon('wallet', 16)}<span>Tu ingreso fijo semanal es <strong>${fmtMoney(inc.amount)}</strong> (${inc.groups.map((g) => esc(g.label)).join(', ')}). Lo detecté en <strong>${plural(inc.weeks, 'semana', 'semanas')}</strong>; el rango fue ${fmtMoney(inc.low)}–${fmtMoney(inc.high)}.</span>`);
+  if (cf.spending.total > 0) {
+    const top = cf.spending.byCategory[0];
+    bullets.push(`${icon('file', 16)}<span>En los últimos 30 días (${esc(windowLabel)}) gastaste <strong>${fmtMoney(cf.spending.total)}</strong> con débito/efectivo: ${fmtMoney(cf.spending.purchases)} en compras y ${fmtMoney(cf.spending.withdrawals)} en retiros.${top ? ` Lo mayor: <strong>${esc(CASH_CAT_LABELS[top.category] || top.category)}</strong> con ${fmtMoney(top.amount)}.` : ''}</span>`);
+  } else {
+    bullets.push(`${icon('file', 16)}<span>No detecté gastos con débito o efectivo en la ventana analizada.</span>`);
+  }
+  if (cf.cardPayments.total > 0) bullets.push(`${icon('check', 16)}<span>Pagaste <strong>${fmtMoney(cf.cardPayments.total)}</strong> a tarjetas desde tus cuentas (${plural(cf.cardPayments.count, 'pago', 'pagos')}). Eso baja tu deuda; no es un gasto nuevo.</span>`);
+  if (cf.internalTransfers.total > 0) bullets.push(`${icon('situation', 16)}<span>Moviste <strong>${fmtMoney(cf.internalTransfers.total)}</strong> entre tus propias cuentas (${plural(cf.internalTransfers.count, 'transferencia', 'transferencias')}). No lo cuento como ingreso ni como gasto.</span>`);
+  if (cf.otherTransfersOut.total > 0) bullets.push(`${icon('calendar', 16)}<span>Enviaste <strong>${fmtMoney(cf.otherTransfersOut.total)}</strong> a terceros en ${plural(cf.otherTransfersOut.count, 'transferencia', 'transferencias')}. Puede ser un pago a familia o a otra cuenta; no lo mezclo con tus gastos de consumo.</span>`);
+  if (cf.otherIncome > 0) bullets.push(`${icon('info', 16)}<span>Recibiste <strong>${fmtMoney(cf.otherIncome)}</strong> en otras transferencias o ingresos (${plural(cf.otherIncomeCount, 'movimiento', 'movimientos')}). No los tomo como ingreso fijo.</span>`);
+  const stats = `<div class="stat-grid">
+      <div class="stat-card"><span class="mini-label">Gastos débito/efectivo</span><strong>${fmtMoney(cf.spending.total)}</strong><span class="stat-sub">${plural(cf.spending.count, 'movimiento', 'movimientos')} en 30 días</span></div>
+      <div class="stat-card"><span class="mini-label">Pagos a tarjetas</span><strong>${fmtMoney(cf.cardPayments.total)}</strong><span class="stat-sub">${cf.cardPayments.count ? plural(cf.cardPayments.count, 'pago detectado', 'pagos detectados') : 'Sin pagos detectados'}</span></div>
+      <div class="stat-card"><span class="mini-label">Entre tus cuentas</span><strong>${fmtMoney(cf.internalTransfers.total)}</strong><span class="stat-sub">${cf.internalTransfers.count ? 'No cuenta como gasto' : 'Sin transferencias internas'}</span></div>
+    </div>`;
+  const catsHtml = cf.spending.byCategory.length
+    ? `<div class="cash-cats">${cf.spending.byCategory.map((c) => {
+        const pct = cf.spending.purchases > 0 ? Math.max(2, Math.round((c.amount / cf.spending.purchases) * 100)) : 0;
+        return `<div class="cash-cat"><div class="cash-cat-row"><span>${esc(CASH_CAT_LABELS[c.category] || c.category)}</span><strong>${fmtMoney(c.amount)}</strong></div><div class="cash-bar"><span style="width:${pct}%"></span></div></div>`;
+      }).join('')}</div>`
+    : `<div class="empty-note">${icon('info', 18)}<span>No detecté compras con débito en la ventana analizada.</span></div>`;
+  const accountsHtml = accounts.map((a) => {
+    const atxs = cf.transactions.filter((t) => t.accountId === a.id).sort((x, y) => String(y.date).localeCompare(String(x.date)));
+    const txHtml = atxs.map((t) => `<div class="tx-row${t.internal ? ' is-internal' : ''}">
+        <div class="tx-main"><span class="tx-date">${fmtDate(t.date, { year: false })}</span><strong>${esc(t.description)}</strong><em>${esc(DEBIT_CATEGORY_LABELS[t.category] || 'Movimiento')}${t.internal ? ' · entre tus cuentas' : ''}${t.subcategory && t.category === 'purchase' && t.subcategory !== 'otros' ? ` · ${esc(CASH_CAT_LABELS[t.subcategory] || t.subcategory)}` : ''}</em></div>
+        <span class="tx-amount ${t.amount < 0 ? 'is-out' : 'is-in'}">${t.amount < 0 ? '−' : '+'}${fmtMoney(Math.abs(t.amount))}</span>
+      </div>`).join('');
+    return `<details class="card account-card">
+      <summary class="account-summary">
+        ${bankMark(a.bank)}
+        <div class="account-main"><strong>${esc(accountLabel(a))}</strong><span>${esc(a.product || 'Cuenta de débito')} · corte ${fmtDate(a.cutDate)}</span></div>
+        <div class="account-figures"><strong>${fmtMoney(a.closingBalance)}</strong><span>saldo final</span></div>
+        ${icon('chevronRight', 16)}
+      </summary>
+      <div class="account-body">
+        <div class="account-meta">
+          <div><span>Periodo</span><strong>${fmtDate(a.periodStart, { year: false })} – ${fmtDate(a.periodEnd)}</strong></div>
+          <div><span>Movimientos</span><strong>${atxs.length}</strong></div>
+          <div><span>Abonos</span><strong>${fmtMoney(a.totalIn)}</strong></div>
+          <div><span>Cargos</span><strong>${fmtMoney(a.totalOut)}</strong></div>
+        </div>
+        <div class="tx-list">${txHtml || `<div class="empty-note"><span>Sin movimientos guardados de esta cuenta.</span></div>`}</div>
+      </div>
+    </details>`;
+  }).join('');
+  return `<div class="caja-page">
+    <div class="page-heading">
+      <p class="eyebrow">Tu caja · ${PHASE}</p>
+      <h1 class="page-title">Tu dinero,<br><em>en claro.</em></h1>
+      <p class="page-sub">Con tus estados de débito · ${esc(windowLabel)}</p>
+    </div>
+    <section class="hero-card">
+      <div class="hero-glow" aria-hidden="true"></div>
+      <div class="hero-top"><span class="hero-label">Ingreso semanal detectado</span><span class="hero-chip">${inc ? 'Calculado' : 'No detectado'}</span></div>
+      <div class="hero-amount">${incomeMain}</div>
+      <div class="hero-breakdown">
+        <div><span>Rango semanal</span><strong>${inc ? `${fmtMoney(inc.low)} – ${fmtMoney(inc.high)}` : '—'}</strong></div>
+        <div><span>Semanas con depósito</span><strong>${inc ? plural(inc.weeks, 'semana', 'semanas') : '—'}</strong></div>
+      </div>
+      <p class="hero-note">${icon('info', 15)}<span>${incomeNote}</span></p>
+    </section>
+    ${stats}
+    <div class="section-head"><h2 class="section-title">Lo que debes saber</h2><span class="section-count">De tu caja</span></div>
+    <section class="card insight-card">
+      <ul class="insight-list">${bullets.map((b) => `<li>${b}</li>`).join('')}</ul>
+      <p class="scenario-note">Ventana de análisis: últimos 30 días hasta tu movimiento más reciente (${esc(windowLabel)}). Es lo que muestran tus estados; no es tu saldo bancario en tiempo real.</p>
+    </section>
+    <div class="section-head"><h2 class="section-title">En qué se fue tu débito</h2><span class="section-count">Categorías automáticas</span></div>
+    <section class="card cash-cat-card">
+      <div class="understand-head"><h3>Compras con débito</h3>${tag('inferido')}</div>
+      ${catsHtml}
+      <p class="scenario-note">Categorías automáticas por el comercio. Los retiros de efectivo (${fmtMoney(cf.spending.withdrawals)}) van aparte porque no se puede saber en qué se gastaron. Las compras con tarjeta de crédito no salen de caja: se pagan con tu plan de pagos.</p>
+    </section>
+    <div class="section-head"><h2 class="section-title">Tus cuentas de débito</h2><span class="section-count">${plural(accounts.length, 'cuenta', 'cuentas')}</span></div>
+    ${accountsHtml}
+    <div class="phase-footer card">
+      <div class="eyebrow">${PHASE} · siguiente paso</div>
+      <p>Ya tienes tu ingreso detectado, tus gastos y tu plan de pagos. Lo siguiente es el presupuesto semanal automático (ingreso − ahorro − compromisos − gastos) y los contratos detectados.</p>
+    </div>
+  </div>`;
 }
 
 function renderPlan() {
   const entries = latestEntries();
-  if (!entries.length) return '';
+  if (!entries.length) {
+    return `<div class="page-heading">
+        <p class="eyebrow">Plan de pagos · ${PHASE}</p>
+        <h1 class="page-title">Paga a tiempo,<br><em>sin adivinar.</em></h1>
+        <p class="page-sub">Necesito un estado de crédito para calcular tu plan semanal.</p>
+      </div>
+      <div class="empty-note">${icon('info', 18)}<span>Aún no has importado una tarjeta de crédito. Importa un estado de BBVA o Nu y aquí verás cuánto pagar esta semana y la siguiente.</span></div>
+      <button type="button" class="btn btn-primary btn-block" data-action="import-pdf" style="margin-top:12px">${icon('upload', 18)} Importar estado de cuenta (PDF)</button>`;
+  }
   const plan = currentPlan(entries);
   const goalKey = state.planGoal === 'noInterest' ? 'noInterest' : 'current';
   const goal = plan.goals[goalKey];
@@ -855,7 +981,7 @@ function renderPlan() {
           <div class="plan-target${goalKey === 'noInterest' ? ' is-active' : ''}"><span>Sin intereses</span><strong>${c.targets.noInterest ? fmtMoney(c.targets.noInterest.amount) : '—'}</strong><small>${c.schedules.noInterest ? `${plural(c.weeks, 'pago', 'pagos')} de ~${fmtMoney(c.schedules.noInterest[0].amount)}` : 'No disponible'}</small></div>
         </div>
         <ul class="plan-parts">${(target.parts || []).map((p) => `<li><span>${esc(p.label)}</span><strong>${fmtMoney(p.amount)}</strong></li>`).join('')}</ul>
-        <p class="scenario-note">${c.separateMsi && c.msiMonthly > 0 ? `Tu estado separa el pago mínimo de la mensualidad de MSI (${fmtMoney(c.msiMonthly)}); la sumamos donde corresponde para no quedarnos cortos.` : 'Tu estado no separa el pago mínimo de los MSI; usamos los montos tal como aparecen, sin sumar dos veces la cuota.'}${c.status === 'programable' && goalKey === 'current' && c.targets.noInterest ? ` Si pagas solo lo mínimo, el saldo que no cubras genera intereses.` : ''}</p>`;
+        <p class="scenario-note">${c.separateMsi && c.msiMonthly > 0 ? `Tu estado separa el pago mínimo de la mensualidad de MSI (${fmtMoney(c.msiMonthly)}); la sumamos donde corresponde para no quedarnos cortos.` : (c.separateMsi ? 'Tu estado publica “Pago mínimo + diferidos”; este periodo no hay una mensualidad de MSI que sumar.' : 'Tu estado no separa el pago mínimo de los MSI; usamos los montos tal como aparecen, sin sumar dos veces la cuota.')}${c.status === 'programable' && goalKey === 'current' && c.targets.noInterest ? ` Si pagas solo lo mínimo, el saldo que no cubras genera intereses.` : ''}</p>`;
     } else if (c.status === 'vencida') {
       body = `<div class="inline-warning">${icon('info', 16)}<span>La fecha límite de este estado ya pasó (${fmtDate(c.dueDate)}). No armo un plan semanal con una fecha vencida: si ya pagaste, importa un estado más reciente; si no, ponte al corriente lo antes posible.</span></div>`;
     } else {
@@ -912,7 +1038,7 @@ function renderDeudas() {
     </div>
     <div class="cards-list">${cardsHtml}</div>
     <button type="button" class="btn btn-soft btn-block" data-action="import-pdf">${icon('upload', 18)} Importar otro estado de cuenta</button>
-    <p class="fineprint">En esta fase leemos estados de crédito de Nu y BBVA. Los de débito y los demás bancos llegan en lo que sigue de la Fase 1B.</p>`;
+    <p class="fineprint">Lee estados de crédito de Nu y BBVA y de débito de BBVA, Banamex y Nu. Los demás formatos llegan en lo que sigue de la Fase 1B.</p>`;
 }
 
 function renderCardDetail(card, statement) {
@@ -1004,7 +1130,7 @@ function renderMemoria() {
     </section>
     <div class="section-head"><h2 class="section-title">Eventos</h2><span class="section-count">${plural(state.events.length, 'evento', 'eventos')}</span></div>
     <section class="card events-card">${eventsHtml}</section>
-    <p class="fineprint">La app no guarda el PDF original ni el texto completo: solo los campos extraídos, las líneas de fuente y este registro de lo que hiciste.</p>`;
+    <p class="fineprint">La app no guarda el PDF original ni el texto completo: solo los campos extraídos, los movimientos de débito, las líneas de fuente y este registro de lo que hiciste.</p>`;
 }
 
 function renderAjustes() {
@@ -1022,22 +1148,22 @@ function renderAjustes() {
       <button type="button" class="btn btn-secondary btn-block" data-action="export-backup" ${hasData ? '' : 'disabled'}>${icon('download', 18)} Exportar respaldo</button>
       <button type="button" class="btn btn-secondary btn-block" data-action="import-backup">${icon('archive', 18)} Importar respaldo</button>
       ${demoBtn}
-      <p class="fineprint fineprint-left">El respaldo es un archivo JSON con tus tarjetas, estados, MSI y eventos. No incluye PDFs originales. Puedes fusionarlo o reemplazar lo actual.</p>
+      <p class="fineprint fineprint-left">El respaldo es un archivo JSON con tus tarjetas, estados, cuentas de débito, movimientos, MSI y eventos. No incluye PDFs originales. Puedes fusionarlo o reemplazar lo actual.</p>
     </section>
     <section class="card settings-card">
       <h2 class="card-title">Privacidad y seguridad</h2>
       <ul class="privacy-list">
         <li>${icon('lock', 18)}<span><strong>Todo se procesa en tu teléfono.</strong> En esta versión no hay servidores ni IA en la nube: tu PDF no se sube a ningún lado.</span></li>
         <li>${icon('shield', 18)}<span><strong>Sin contraseñas bancarias.</strong> No hay conexión automática con tu banco.</span></li>
-        <li>${icon('file', 18)}<span><strong>El PDF original no se guarda.</strong> Solo los campos extraídos y sus líneas de fuente.</span></li>
-        <li>${icon('archive', 18)}<span><strong>El respaldo no incluye PDFs.</strong> Guárdalo en un lugar seguro; no va cifrado en esta versión.</span></li>
+        <li>${icon('file', 18)}<span><strong>El PDF original no se guarda.</strong> Solo los campos extraídos, los movimientos de débito y sus líneas de fuente.</span></li>
+        <li>${icon('archive', 18)}<span><strong>El respaldo no incluye PDFs.</strong> Sí incluye tus cuentas y movimientos de débito. Guárdalo en un lugar seguro; no va cifrado en esta versión.</span></li>
         <li>${icon('spark', 18)}<span><strong>Sin publicidad ni venta de datos.</strong> Antes de cualquier cifrado en reposo o conexión futura (Fase 5), se avisará.</span></li>
       </ul>
     </section>
     <section class="card settings-card">
       <h2 class="card-title">Acerca de Mi Semana</h2>
-      <p>Estás en la <strong>Fase 1B</strong> (versión ${APP_VERSION}). Lee estados de crédito de Nu y BBVA, arma tu situación de deuda y tu plan semanal de pagos.</p>
-      <p class="muted">Lo siguiente: estados de débito, ingreso conservador, presupuesto automático de caja, conciliación, contratos detectados e IA que entiende tu situación (Fase 4).</p>
+      <p>Estás en la <strong>Fase 1B</strong> (versión ${APP_VERSION}). Lee estados de crédito de Nu y BBVA y de débito de BBVA, Banamex y Nu; arma tu situación de deuda, tu plan semanal de pagos y tu caja.</p>
+      <p class="muted">Lo siguiente: presupuesto semanal automático, contratos detectados, conciliación fina, más formatos y la IA que entiende tu situación (Fase 4).</p>
       <p class="fineprint fineprint-left">Para instalarla en tu teléfono: en Chrome o Edge, menú ⋮ → <em>Agregar a pantalla de inicio</em> o <em>Instalar app</em>.</p>
       <p class="fineprint fineprint-left">Lector local: ${PARSER_VERSION} · App: ${APP_VERSION} · Sin conexión con bancos.</p>
       <a class="btn btn-soft btn-block" href="./update.html">${icon('download', 18)} Forzar actualización de la app</a>
@@ -1049,9 +1175,56 @@ function renderAjustes() {
     </section>`;
 }
 
+function renderDebitReview(pending) {
+  const p = pending.parsed;
+  const bank = p.bank || { code: '?', name: 'Banco' };
+  const acct = p.account || {};
+  const issues = p.issues || [];
+  const demoWarn = state.appMode === 'demo' ? `<div class="banner banner-warn">${icon('spark', 17)}<span>Estás en <strong>datos de ejemplo</strong>. Al guardar esta cuenta real, se reemplazarán por tus datos.</span></div>` : '';
+  const statusBanner = issues.length
+    ? `<div class="banner banner-warn">${icon('alert', 17)}<span>Leí los movimientos, pero hay <strong>${plural(issues.length, 'aviso', 'avisos')}</strong> de consistencia. Revisa los totales antes de guardar; nada se inventó.</span></div>`
+    : `<div class="banner banner-ok">${icon('check', 17)}<span>Leí tu cuenta y sus movimientos. Los totales cuadran con el estado.</span></div>`;
+  const movs = p.movements || [];
+  const movHtml = movs.map((m) => `<div class="tx-row"><div class="tx-main"><span class="tx-date">${fmtDate(m.date, { year: false })}</span><strong>${esc(m.description)}</strong><em>${esc(DEBIT_CATEGORY_LABELS[m.category] || 'Movimiento')}${m.subcategory && m.category === 'purchase' && m.subcategory !== 'otros' ? ` · ${esc(CASH_CAT_LABELS[m.subcategory] || m.subcategory)}` : ''}</em></div><span class="tx-amount ${m.amount < 0 ? 'is-out' : 'is-in'}">${m.amount < 0 ? '−' : '+'}${fmtMoney(Math.abs(m.amount))}</span></div>`).join('');
+  const issueHtml = issues.length ? `<ul class="issue-list" style="margin:8px 0 0 18px">${issues.map((i) => `<li>${esc(i.message || i.field)}</li>`).join('')}</ul>` : '';
+  return `<div class="review-page">
+    ${topbarBack('#situacion', 'Cancelar', { action: 'cancel-review' })}
+    <main class="page">
+      <p class="eyebrow">Lectura local · ${esc(bank.name)} débito${acct.last4 ? ` •••• ${esc(acct.last4)}` : ''}</p>
+      <h1 class="page-title">Esto encontré<br><em>en tu cuenta.</em></h1>
+      <p class="lede">Leí el PDF en tu teléfono. Aquí están el saldo, el periodo y los movimientos de tu cuenta. Nada se guarda hasta que toques “Guardar cuenta”.</p>
+      ${demoWarn}
+      ${statusBanner}
+      <section class="card">
+        <div class="plan-card-head">
+          <div class="card-id">${bankMark(bank.code)}<div><strong>${esc(accountLabel({ bank: bank.code, bankName: bank.name, last4: acct.last4 }))}</strong><span>${esc(acct.product || 'Cuenta de débito')} · corte ${fmtDate(p.cutDate)}</span></div></div>
+        </div>
+        <div class="statement-pair three">
+          <div><span class="mini-label">Saldo inicial</span><strong>${fmtMoney(p.openingBalance)}</strong></div>
+          <div><span class="mini-label">Abonos</span><strong>${fmtMoney(p.totalIn)}</strong></div>
+          <div><span class="mini-label">Cargos</span><strong>${fmtMoney(p.totalOut)}</strong></div>
+        </div>
+        <div class="statement-pair">
+          <div><span class="mini-label">Saldo final</span><strong>${fmtMoney(p.closingBalance)}</strong></div>
+          <div><span class="mini-label">Periodo</span><strong>${fmtDate(p.periodStart, { year: false })} – ${fmtDate(p.periodEnd)}</strong></div>
+        </div>
+        ${issueHtml}
+      </section>
+      <div class="section-head"><h2 class="section-title">Movimientos detectados</h2><span class="section-count">${plural(movs.length, 'movimiento', 'movimientos')}</span></div>
+      <section class="card tx-card"><div class="tx-list">${movHtml}</div></section>
+      <div class="review-actions">
+        <button type="button" class="btn btn-primary btn-block" data-action="save-review">${icon('check', 19)} Guardar cuenta</button>
+        <button type="button" class="btn btn-ghost btn-block" data-action="cancel-review">Descartar</button>
+      </div>
+      <p class="fineprint">Si descartas, no se guarda nada. El PDF original no se queda en la app; solo los movimientos y sus descripciones.</p>
+    </main>
+  </div>`;
+}
+
 function renderReview() {
   const pending = state.pending;
   if (!pending) return '';
+  if (pending.kind === 'debit') return renderDebitReview(pending);
   const parsed = pending.parsed;
   const bank = parsed.bank || { code: '?', name: 'Banco' };
   const last4 = getField({ fields: parsed.fields }, 'last4');
@@ -1107,7 +1280,12 @@ function renderAppView() {
   let content = '';
   let activeTab = tab;
   let header = topbarMain();
-  if (tab === 'situacion') content = renderHome();
+  if (tab === 'situacion') {
+    if (latestEntries().length) content = renderHome();
+    else if (state.accounts.length) { content = renderCaja(); activeTab = 'caja'; }
+    else content = renderHome();
+  }
+  else if (tab === 'caja') content = renderCaja();
   else if (tab === 'deudas') {
     const card = state.route.cardId ? state.cards.find((c) => c.id === state.route.cardId) : null;
     if (card) {
@@ -1134,8 +1312,8 @@ function render({ keepScroll = false } = {}) {
     html = renderReview();
   } else if (state.route.tab === 'revisar' && !state.pending) {
     state.route = { tab: 'situacion' };
-    html = state.appMode === 'empty' && state.cards.length === 0 ? renderEmpty() : renderAppView();
-  } else if (state.appMode === 'empty' && state.cards.length === 0) {
+    html = state.appMode === 'empty' && state.cards.length === 0 && state.accounts.length === 0 ? renderEmpty() : renderAppView();
+  } else if (state.appMode === 'empty' && state.cards.length === 0 && state.accounts.length === 0) {
     html = renderEmpty();
   } else {
     html = renderAppView();
@@ -1149,7 +1327,7 @@ function render({ keepScroll = false } = {}) {
 function parseHash() {
   const raw = (location.hash || '#situacion').replace(/^#\/?/, '');
   const parts = raw.split('/').filter(Boolean).map((p) => { try { return decodeURIComponent(p); } catch { return p; } });
-  const tab = ['situacion', 'plan', 'deudas', 'memoria', 'ajustes', 'revisar'].includes(parts[0]) ? parts[0] : 'situacion';
+  const tab = ['situacion', 'caja', 'plan', 'deudas', 'memoria', 'ajustes', 'revisar'].includes(parts[0]) ? parts[0] : 'situacion';
   if (tab === 'deudas' && parts[1]) return { tab, cardId: parts[1], statementId: parts[2] || null };
   if (tab === 'revisar') return { tab: 'revisar' };
   return { tab };
@@ -1192,6 +1370,16 @@ async function onPdfSelected(file) {
       if (choice === 'view') go(`#deudas/${dup.cardId}/${dup.id}`);
       return;
     }
+    const dupAcct = state.accounts.find((a) => a.source?.hash === hash);
+    if (dupAcct) {
+      const choice = await infoModal({
+        title: 'Este estado ya está importado',
+        body: `<p>Ya tienes en la app este mismo PDF: <strong>${esc(accountLabel(dupAcct))}</strong>, corte ${fmtDate(dupAcct.cutDate)}.</p><p class="muted">No lo dupliqué. Puedes ver tus cuentas o importar otro distinto.</p>`,
+        actions: [{ label: 'Ver mi caja', value: 'view', style: 'primary' }, { label: 'Cerrar', value: 'close', style: 'secondary' }],
+      });
+      if (choice === 'view') go('#caja');
+      return;
+    }
   }
   let password;
   let extraction = null;
@@ -1215,14 +1403,18 @@ async function onPdfSelected(file) {
     }
   }
   if (parseError) { await alertModal({ title: 'No pude leer el PDF', message: esc(parseError) }); return; }
-  const parsed = parseStatementText(extraction.text, { referenceYear: new Date().getFullYear() });
+  const kind = detectStatementKind(extraction.text);
+  const pendingKind = kind === 'debit' ? 'debit' : 'credit';
+  const parsed = pendingKind === 'debit'
+    ? parseDebitStatementText(extraction.text, { layout: extraction.layout, referenceYear: new Date().getFullYear() })
+    : parseStatementText(extraction.text, { referenceYear: new Date().getFullYear() });
   hideBusy();
   if (!parsed.ok) {
-    const title = parsed.error?.code === 'unsupported_bank' ? 'Ese banco todavía no llega' : 'No pude leer este estado';
+    const title = ['unsupported_bank', 'unsupported_debit'].includes(parsed.error?.code) ? 'Ese formato todavía no llega' : 'No pude leer este estado';
     await alertModal({ title, message: esc(parsed.error?.message || 'No pude interpretar este estado de cuenta.') });
     return;
   }
-  state.pending = { parsed, pdfHash: hash, pages: extraction.pages };
+  state.pending = { kind: pendingKind, parsed, pdfHash: hash, pages: extraction.pages };
   state.reviewEdit = false;
   state.reviewError = '';
   state.route = { tab: 'revisar' };
@@ -1244,6 +1436,24 @@ function setReviewEdit(on) {
 async function saveReview() {
   const pending = state.pending;
   if (!pending) return;
+  if (pending.kind === 'debit') {
+    try {
+      showBusy('Guardando tu cuenta', 'Calculando tu caja en el teléfono.');
+      await persistDebitParsed({ parsed: pending.parsed, pdfHash: pending.pdfHash });
+      hideBusy();
+      state.pending = null;
+      state.reviewEdit = false;
+      state.reviewError = '';
+      await loadData();
+      if (location.hash === '#caja') render(); else location.hash = '#caja';
+      showToast('Cuenta guardada. Tu caja se actualizó.');
+    } catch (e) {
+      hideBusy();
+      console.error('Save debit error', e);
+      await alertModal({ title: 'No se pudo guardar', message: esc(e?.message || 'Inténtalo de nuevo.') });
+    }
+    return;
+  }
   let parsed = pending.parsed;
   let corrections = [];
   if (state.reviewEdit) {
@@ -1279,11 +1489,11 @@ async function persistParsed({ parsed, pdfHash = null, isDemo = false, correctio
   const last4 = getField({ fields: parsed.fields }, 'last4');
   if (!isDemo && state.appMode === 'demo') {
     await clearAll();
-    state.cards = []; state.statements = []; state.events = []; state.appMode = 'empty';
+    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.events = []; state.appMode = 'empty';
   }
   if (isDemo) {
     await clearAll();
-    state.cards = []; state.statements = []; state.events = []; state.appMode = 'empty';
+    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.events = []; state.appMode = 'empty';
   }
   let card = state.cards.find((c) => c.bank === bank.code && (c.last4 || null) === (last4 || null));
   if (!card) {
@@ -1327,9 +1537,75 @@ async function persistParsed({ parsed, pdfHash = null, isDemo = false, correctio
   return { cardId: card.id, statementId: st.id };
 }
 
+async function persistDebitParsed({ parsed, pdfHash = null }) {
+  const today = new Date().toISOString();
+  const bank = parsed.bank || { code: 'unknown', name: 'Banco' };
+  const acc = parsed.account || {};
+  if (state.appMode === 'demo') {
+    await clearAll();
+    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.events = []; state.appMode = 'empty';
+  }
+  const baseId = `acct-${bank.code}-${acc.last4 || 'sin-terminacion'}`;
+  let account = state.accounts.find((a) => a.id === baseId) || state.accounts.find((a) => a.bank === bank.code && a.kind === 'debit' && (a.last4 || null) === (acc.last4 || null));
+  const source = { kind: 'pdf', hash: pdfHash || null };
+  if (!account) {
+    account = {
+      id: state.accounts.some((a) => a.id === baseId) ? `acct-${uid('x')}` : baseId,
+      bank: bank.code, bankName: bank.name, kind: 'debit', last4: acc.last4 || null, product: acc.product || 'Cuenta de débito',
+      periodStart: parsed.periodStart || null, periodEnd: parsed.periodEnd || null, cutDate: parsed.cutDate || null,
+      openingBalance: parsed.openingBalance ?? null, closingBalance: parsed.closingBalance ?? null,
+      totalIn: parsed.totalIn ?? null, totalOut: parsed.totalOut ?? null,
+      source, parserVersion: parsed.parserVersion || PARSER_VERSION, createdAt: today, updatedAt: today,
+    };
+    await dbPut('accounts', account);
+    state.accounts.push(account);
+  } else {
+    const prevCut = account.cutDate || null;
+    const isNewer = !prevCut || String(parsed.cutDate || '') >= String(prevCut);
+    if (isNewer) {
+      Object.assign(account, {
+        bankName: bank.name, last4: acc.last4 || account.last4, product: acc.product || account.product,
+        periodStart: parsed.periodStart || null, periodEnd: parsed.periodEnd || null, cutDate: parsed.cutDate || null,
+        openingBalance: parsed.openingBalance ?? null, closingBalance: parsed.closingBalance ?? null,
+        totalIn: parsed.totalIn ?? null, totalOut: parsed.totalOut ?? null,
+        source, parserVersion: parsed.parserVersion || PARSER_VERSION,
+      });
+    }
+    account.updatedAt = today;
+    await dbPut('accounts', account);
+  }
+  // Movimientos: se agregan sin duplicar por cuenta + fecha + descripción + monto.
+  const sig = (t) => `${t.accountId}|${t.date}|${t.description}|${t.amount}`;
+  const existing = new Set(state.transactions.map(sig));
+  const hashPart = (pdfHash || uid('x')).slice(0, 10);
+  const toAdd = [];
+  parsed.movements.forEach((m, idx) => {
+    const tx = {
+      id: `tx-${hashPart}-${idx}`, accountId: account.id, bank: bank.code, bankName: bank.name, last4: account.last4 || null,
+      date: m.date, description: m.description, amount: m.amount, balance: m.balance ?? null,
+      category: m.category, categoryLabel: m.categoryLabel || DEBIT_CATEGORY_LABELS[m.category] || 'Movimiento',
+      subcategory: m.subcategory || null,
+      ...(m.incomeKey ? { incomeKey: m.incomeKey, incomeLabel: m.incomeLabel } : {}),
+      sourceLine: m.sourceLine || null, sourceHash: pdfHash || null, createdAt: today,
+    };
+    if (existing.has(sig(tx))) return;
+    existing.add(sig(tx));
+    toAdd.push(tx);
+  });
+  for (const tx of toAdd) {
+    await dbPut('transactions', tx);
+    state.transactions.push(tx);
+  }
+  await setMeta('appMode', 'real');
+  state.appMode = 'real';
+  const added = toAdd.length;
+  await addEvent('import_debit', `Importaste un estado de débito de ${bank.name}${acc.last4 ? ` ••••${acc.last4}` : ''}${parsed.cutDate ? ` · corte ${fmtDate(parsed.cutDate)}` : ''} (${plural(added, 'movimiento nuevo', 'movimientos nuevos')})`, { accountId: account.id, bank: bank.code, last4: acc.last4 || null, pdfHash: pdfHash || null, added });
+  return { accountId: account.id, added };
+}
+
 // ---------- Demo / respaldo / borrado ----------
 async function loadDemo() {
-  if (state.appMode === 'real' && state.cards.length) {
+  if (state.appMode === 'real' && (state.cards.length || state.accounts.length)) {
     await alertModal({ title: 'Ya tienes datos reales', message: 'Para probar con datos de ejemplo, primero borra tus datos actuales desde Ajustes. Así no se mezclan.' });
     return;
   }
@@ -1361,7 +1637,7 @@ async function exitDemo() {
   showToast('Datos de ejemplo eliminados.');
 }
 async function resetAll() {
-  const ok = await confirmModal({ title: '¿Borrar todos mis datos?', body: '<p>Se borrarán tus tarjetas, estados, MSI, cargos recurrentes y la memoria de este teléfono. <strong>No se puede deshacer.</strong></p><p class="muted">Si quieres conservar una copia, exporta un respaldo antes.</p>', confirmLabel: 'Sí, borrar todo', danger: true });
+  const ok = await confirmModal({ title: '¿Borrar todos mis datos?', body: '<p>Se borrarán tus tarjetas, estados, cuentas de débito, movimientos, MSI, cargos recurrentes y la memoria de este teléfono. <strong>No se puede deshacer.</strong></p><p class="muted">Si quieres conservar una copia, exporta un respaldo antes.</p>', confirmLabel: 'Sí, borrar todo', danger: true });
   if (!ok) return;
   await clearAll();
   state.pending = null;
@@ -1372,13 +1648,13 @@ async function resetAll() {
   showToast('Tus datos fueron borrados.');
 }
 async function exportBackup() {
-  if (!state.cards.length) { showToast('No hay datos para exportar.'); return; }
+  if (!state.cards.length && !state.accounts.length) { showToast('No hay datos para exportar.'); return; }
   try {
     await addEvent('export', 'Exportaste un respaldo de tus datos', {});
     const backup = {
-      app: 'mi-semana', backupVersion: 1, exportedAt: new Date().toISOString(),
+      app: 'mi-semana', backupVersion: 2, exportedAt: new Date().toISOString(),
       appMode: state.appMode === 'demo' ? 'demo' : 'real',
-      cards: state.cards, statements: state.statements, events: state.events,
+      cards: state.cards, statements: state.statements, accounts: state.accounts, transactions: state.transactions, events: state.events,
     };
     const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -1394,14 +1670,17 @@ async function exportBackup() {
 }
 function normalizeBackup(backup) {
   if (!backup || typeof backup !== 'object') return { ok: false, error: 'El archivo no es un respaldo válido.' };
-  if (backup.app !== 'mi-semana' || backup.backupVersion !== 1) return { ok: false, error: 'Este archivo no parece un respaldo de Mi Semana (versión 1).' };
+  if (backup.app !== 'mi-semana' || ![1, 2].includes(backup.backupVersion)) return { ok: false, error: 'Este archivo no parece un respaldo de Mi Semana (versión 1 o 2).' };
   if (!Array.isArray(backup.cards) || !Array.isArray(backup.statements) || !Array.isArray(backup.events)) return { ok: false, error: 'El respaldo está incompleto o dañado.' };
   const cards = backup.cards.filter((c) => c && typeof c === 'object' && c.id && c.bank).map((c) => ({ ...c, bank: String(c.bank), last4: c.last4 ? String(c.last4).slice(0, 4) : null, bankName: c.bankName || bankName(c.bank) }));
   const validCardIds = new Set(cards.map((c) => c.id));
   const statements = backup.statements.filter((s) => s && typeof s === 'object' && s.id && validCardIds.has(s.cardId) && s.fields && typeof s.fields === 'object');
   const events = backup.events.filter((e) => e && typeof e === 'object' && e.id && e.summary);
-  const appMode = backup.appMode === 'demo' ? 'demo' : (cards.length ? 'real' : 'empty');
-  return { ok: true, data: { appMode, cards, statements, events } };
+  const accounts = (Array.isArray(backup.accounts) ? backup.accounts : []).filter((a) => a && typeof a === 'object' && a.id && a.bank && a.kind !== 'credit');
+  const validAccountIds = new Set(accounts.map((a) => a.id));
+  const transactions = (Array.isArray(backup.transactions) ? backup.transactions : []).filter((t) => t && typeof t === 'object' && t.id && validAccountIds.has(t.accountId) && t.date && Number.isFinite(t.amount));
+  const appMode = backup.appMode === 'demo' ? 'demo' : ((cards.length || accounts.length) ? 'real' : 'empty');
+  return { ok: true, data: { appMode, cards, statements, accounts, transactions, events } };
 }
 async function onBackupSelected(file) {
   if (!file) return;
@@ -1416,9 +1695,9 @@ async function onBackupSelected(file) {
   const norm = normalizeBackup(backup);
   if (!norm.ok) { await alertModal({ title: 'Respaldo inválido', message: esc(norm.error) }); return; }
   const d = norm.data;
-  const currentReal = state.appMode === 'real' && state.cards.length > 0;
-  const canMerge = currentReal && d.appMode === 'real' && d.statements.length > 0;
-  const body = `<p>El respaldo tiene:</p><ul class="modal-list"><li>${plural(d.cards.length, 'tarjeta', 'tarjetas')}</li><li>${plural(d.statements.length, 'estado', 'estados')}</li><li>${plural(d.events.length, 'evento', 'eventos')}</li></ul><p class="muted">${d.appMode === 'demo' ? 'Es un respaldo de datos de ejemplo.' : d.exportedAt ? `Exportado el ${esc(fmtDateTime(d.exportedAt))}.` : ''}${canMerge ? '' : ' La fusión solo está disponible cuando ambos lados tienen datos reales; si no, reemplaza lo actual.'}</p>`;
+  const currentReal = state.appMode === 'real' && (state.cards.length > 0 || state.accounts.length > 0);
+  const canMerge = currentReal && d.appMode === 'real' && (d.statements.length > 0 || d.accounts.length > 0);
+  const body = `<p>El respaldo tiene:</p><ul class="modal-list"><li>${plural(d.cards.length, 'tarjeta', 'tarjetas')}</li><li>${plural(d.statements.length, 'estado', 'estados')}</li><li>${plural(d.accounts.length, 'cuenta de débito', 'cuentas de débito')} y ${plural(d.transactions.length, 'movimiento', 'movimientos')}</li><li>${plural(d.events.length, 'evento', 'eventos')}</li></ul><p class="muted">${d.appMode === 'demo' ? 'Es un respaldo de datos de ejemplo.' : d.exportedAt ? `Exportado el ${esc(fmtDateTime(d.exportedAt))}.` : ''}${canMerge ? '' : ' La fusión solo está disponible cuando ambos lados tienen datos reales; si no, reemplaza lo actual.'}</p>`;
   const choice = await infoModal({
     title: 'Importar respaldo',
     body,
@@ -1433,15 +1712,15 @@ async function onBackupSelected(file) {
     if (choice === 'merge') {
       showBusy('Fusionando respaldo', 'Combinando lo que ya tienes con el respaldo…');
       const result = await mergeBackup(d);
-      await addEvent('backup_merge', `Fusionaste un respaldo (${result.addedStatements} estados nuevos, ${result.addedCards} tarjetas nuevas)`, result);
+      await addEvent('backup_merge', `Fusionaste un respaldo (${result.addedStatements} estados nuevos, ${result.addedCards} tarjetas nuevas, ${result.addedAccounts} cuentas y ${result.addedTransactions} movimientos nuevos)`, result);
       hideBusy();
       await loadData();
       go('#situacion');
       showToast('Respaldo fusionado sin duplicar lo que ya tenías.');
     } else {
       showBusy('Restaurando respaldo', 'Reemplazando tus datos actuales…');
-      await replaceAll({ appMode: d.appMode, cards: d.cards, statements: d.statements, events: d.events });
-      if (d.appMode !== 'empty') await addEvent('backup_restore', 'Restauraste un respaldo (reemplazando lo anterior)', { cards: d.cards.length, statements: d.statements.length });
+      await replaceAll({ appMode: d.appMode, cards: d.cards, statements: d.statements, accounts: d.accounts, transactions: d.transactions, events: d.events });
+      if (d.appMode !== 'empty') await addEvent('backup_restore', 'Restauraste un respaldo (reemplazando lo anterior)', { cards: d.cards.length, statements: d.statements.length, accounts: d.accounts.length, transactions: d.transactions.length });
       hideBusy();
       await loadData();
       go(d.appMode === 'empty' ? '#situacion' : '#situacion');
@@ -1517,12 +1796,18 @@ async function deleteStatement(statementId) {
       state.cards = state.cards.filter((c) => c.id !== card.id);
     }
     if (state.cards.length === 0) {
-      // Sin tarjetas no hay situación que mostrar: volvemos a la pantalla inicial
-      // y limpiamos la memoria para no dejar eventos huérfanos.
-      await clearAll();
-      state.cards = []; state.statements = []; state.events = []; state.appMode = 'empty';
-      go('#situacion');
-      showToast('Estado eliminado. No quedan más datos.');
+      if (state.accounts.length === 0) {
+        // Sin tarjetas ni cuentas no hay nada que mostrar: volvemos al inicio y
+        // limpiamos la memoria para no dejar eventos huérfanos.
+        await clearAll();
+        state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.events = []; state.appMode = 'empty';
+        go('#situacion');
+        showToast('Estado eliminado. No quedan más datos.');
+      } else {
+        await addEvent('delete_statement', `Eliminaste un estado de ${bankName(st.bank, st.bankName)}${st.last4 ? ` ••••${st.last4}` : ''} con corte ${fmtDate(getVal(st, 'cutDate'))}`, { statementId: st.id, cardId: st.cardId });
+        go('#situacion');
+        showToast('Estado eliminado. Quedan tus cuentas de débito.');
+      }
       return;
     }
     await addEvent('delete_statement', `Eliminaste un estado de ${bankName(st.bank, st.bankName)}${st.last4 ? ` ••••${st.last4}` : ''} con corte ${fmtDate(getVal(st, 'cutDate'))}`, { statementId: st.id, cardId: st.cardId });
