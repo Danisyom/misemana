@@ -1,11 +1,11 @@
-// Mi Semana — Fase 1A
+// Mi Semana — Fase 1A + plan semanal de pagos (Fase 1B)
 // PWA local-first: lee un estado de crédito PDF (Nu/BBVA) en el teléfono,
 // arma "Mi situación" de deuda y guarda memoria + respaldo. Sin servidores,
 // sin subir PDFs, sin pedir contraseñas bancarias.
 import {
   parseStatementText, summarizeStatement, aggregateRecurring, computeIssues,
   getField, formatSpanishDate, msiSummary, parseAmount, parseDate,
-  PARSER_VERSION,
+  PARSER_VERSION, buildPaymentPlan,
 } from './parser.js';
 import { buildDemoText, localISO } from './demo.js';
 import {
@@ -13,8 +13,8 @@ import {
 } from './db.js';
 import { extractPdfText, isPasswordError } from './pdf-text.js';
 
-const PHASE = 'Fase 1A';
-const APP_VERSION = '0.2.1';
+const PHASE = 'Fase 1B';
+const APP_VERSION = '0.3.0';
 const MONTHS_SHORT = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 
@@ -180,6 +180,7 @@ const state = {
   pending: null,
   reviewEdit: false,
   reviewError: '',
+  planGoal: 'current',
   returnHash: '#situacion',
   toastTimer: null,
 };
@@ -375,6 +376,10 @@ function allPlans(entries) {
   }
   return out;
 }
+function currentPlan(entries = latestEntries()) {
+  const sts = entries.map(({ card, statement }) => ({ ...statement, label: cardLabel(card) }));
+  return buildPaymentPlan(sts, todayISO());
+}
 
 // ---------- Formularios de estado ----------
 function inputValueFor(key, field) {
@@ -469,6 +474,7 @@ function demoBanner() {
 function bottomNav(active = 'situacion') {
   const items = [
     ['situacion', 'Situación', 'situacion'],
+    ['plan', 'Plan', 'calendar'],
     ['deudas', 'Deudas', 'deudas'],
     ['memoria', 'Memoria', 'memoria'],
     ['ajustes', 'Ajustes', 'ajustes'],
@@ -672,8 +678,8 @@ function renderEmpty() {
       </ul>
       <section class="phase-note card">
         <div class="eyebrow">${PHASE} · lo que ya hace</div>
-        <p>Lee estados de crédito de <strong>Nu y BBVA</strong> y arma tu situación de deuda: saldo, corte, pago, intereses, MSI y cargos recurrentes.</p>
-        <p class="muted">Lo siguiente: estados de débito, presupuesto automático, conciliación y plan de pagos.</p>
+        <p>Lee estados de crédito de <strong>Nu y BBVA</strong> y arma tu situación de deuda y tu plan semanal de pagos: saldo, corte, pago, intereses, MSI, cargos recurrentes y cuánto pagar cada semana.</p>
+        <p class="muted">Lo siguiente: estados de débito, ingreso conservador, presupuesto automático y conciliación.</p>
       </section>
       <p class="fineprint">¿Cómo consigo mi estado? En la app de tu banco: <em>Estado de cuenta → Descargar PDF</em>. Guárdalo y compártelo aquí. Si está protegido, te pediremos su contraseña solo para abrirlo.</p>
     </main>
@@ -718,7 +724,7 @@ function renderHome() {
     const dl = daysLabel(sum);
     const noInterest = sum.noInterest ?? sum.stateBalance;
     const pastNote = sum.dueStatus === 'pasada'
-      ? `<div class="inline-warning">${icon('info', 16)}<span>Según este estado, la fecha límite ya pasó. La app aún no sabe si lo pagaste; lo veremos al conciliar pagos en la Fase 1B.</span></div>`
+      ? `<div class="inline-warning">${icon('info', 16)}<span>Según este estado, la fecha límite ya pasó. La app aún no sabe si lo pagaste; lo veremos al conciliar pagos cuando leamos tu estado de débito.</span></div>`
       : '';
     return `<article class="card pay-card">
       <div class="pay-head">
@@ -760,6 +766,17 @@ function renderHome() {
       <a class="text-link" href="#deudas/${esc(card.id)}" data-nav="#deudas/${esc(card.id)}">Entiende tu estado ${icon('chevronRight', 16)}</a>
     </section>`);
   }
+  const plan = currentPlan(entries);
+  const planCur = plan.goals.current;
+  const planNo = plan.goals.noInterest;
+  let planTeaser = '';
+  if (planCur.weeks > 0 || planNo.weeks > 0) {
+    planTeaser = `<section class="card plan-teaser">
+      <div class="plan-teaser-head"><h3>Tu plan de pagos</h3><a class="text-link" href="#plan" data-nav="#plan">Ver plan ${icon('chevronRight', 16)}</a></div>
+      ${planCur.weeks ? `<div class="plan-teaser-goal"><div class="plan-teaser-row"><span>Al corriente</span><strong>${fmtMoney(planCur.schedule[0].amount)} esta semana</strong></div><p class="plan-teaser-sub">${fmtMoney(planCur.total)} en ${plural(planCur.weeks, 'pago', 'pagos')} · antes de cada fecha límite</p></div>` : ''}
+      ${planNo.weeks ? `<div class="plan-teaser-goal"><div class="plan-teaser-row"><span>Sin intereses</span><strong>${fmtMoney(planNo.schedule[0].amount)} esta semana</strong></div><p class="plan-teaser-sub">${fmtMoney(planNo.total)} en ${plural(planNo.weeks, 'pago', 'pagos')} · cubre compras regulares y MSI</p></div>` : ''}
+    </section>`;
+  }
   const issuesBlock = issues.length ? `<section class="card review-needed">
       <div class="review-needed-head">${icon('alert', 18)}<strong>Por revisar en tus estados</strong></div>
       ${issues.map(({ card, statement, issues: list }) => `<div class="review-needed-row"><div><strong>${esc(cardLabel(card))}</strong> <span class="muted">corte ${fmtDate(getVal(statement, 'cutDate'))}</span></div><button type="button" class="btn btn-small btn-secondary" data-action="edit-statement" data-statement-id="${esc(statement.id)}">${icon('pencil', 15)} Corregir</button><ul class="issue-list">${list.map((it) => `<li>${esc(it.label)}: no encontrado</li>`).join('')}</ul></div>`).join('')}
@@ -785,6 +802,7 @@ function renderHome() {
       <div class="stat-card"><span class="mini-label">Pago mínimo</span><strong>${fmtMoney(minTotal)}</strong><span class="stat-sub">${minValues.length ? 'Suma de tus estados' : 'No detectado'}</span></div>
     </div>
     ${insights.length ? `<div class="section-head"><h2 class="section-title">Lo que debes saber</h2><span class="section-count">De tu estado</span></div>${insights.join('')}` : ''}
+    ${planTeaser}
     <div class="section-head"><h2 class="section-title">Próximos pagos</h2><span class="section-count">${plural(entries.length, 'tarjeta', 'tarjetas')}</span></div>
     ${dueCards}
     <div class="section-head"><h2 class="section-title">Meses sin intereses</h2><span class="section-count">${plans.length ? plural(plans.length, 'plan', 'planes') : 'Sin MSI'}</span></div>
@@ -794,8 +812,83 @@ function renderHome() {
     ${issuesBlock}
     <div class="phase-footer card">
       <div class="eyebrow">${PHASE} · siguiente paso</div>
-      <p>Ya leí tus estados de crédito. En la Fase 1B llegan los estados de débito, el presupuesto automático, la conciliación y tu plan semanal de pagos.</p>
+      <p>Ya tienes tu plan de pagos semanal con tus últimos estados. En lo que sigue de la Fase 1B llegan los estados de débito, tu ingreso conservador, el presupuesto automático de caja y la conciliación.</p>
     </div>`;
+}
+
+function renderPlan() {
+  const entries = latestEntries();
+  if (!entries.length) return '';
+  const plan = currentPlan(entries);
+  const goalKey = state.planGoal === 'noInterest' ? 'noInterest' : 'current';
+  const goal = plan.goals[goalKey];
+  const names = { current: 'Al corriente', noInterest: 'Sin intereses' };
+  const descriptions = {
+    current: 'Cubre lo mínimo que pide tu estado para no caer en mora: el pago mínimo y la mensualidad de tus compras a meses (cuando el estado los separa, como BBVA).',
+    noInterest: 'Cubre tus compras regulares del periodo y la mensualidad de tus MSI. Así no se generan intereses sobre tus compras regulares.',
+  };
+  const toggle = `<div class="goal-toggle" role="tablist" aria-label="Meta de pago">
+      ${['current', 'noInterest'].map((k) => `<button type="button" role="tab" aria-selected="${goalKey === k}" class="goal-btn" data-action="set-plan-goal" data-goal="${k}">${names[k]}</button>`).join('')}
+    </div>
+    <p class="goal-desc">${esc(descriptions[goalKey])}</p>`;
+  let weeksCard = '';
+  if (goal.weeks > 0) {
+    weeksCard = `<section class="card plan-weeks">
+      <div class="understand-head"><h3>Semana a semana</h3>${tag('estimado')}</div>
+      <div class="plan-total"><span>Total · ${esc(names[goalKey].toLowerCase())}</span><strong>${fmtMoney(goal.total)}</strong></div>
+      <ol class="week-list">${goal.schedule.map((w) => `<li class="week-row">
+        <div class="week-main"><strong>Semana ${w.index}${w.index === 1 ? ' · esta semana' : ''}</strong><span>${fmtDate(w.startISO, { year: false })} – ${fmtDate(w.endISO)}</span></div>
+        <div class="week-amount"><strong>${fmtMoney(w.amount)}</strong><span>Acumulado ${fmtMoney(w.cumulative)}</span></div>
+      </li>`).join('')}</ol>
+      <p class="scenario-note">${goal.cardCount > 1 ? `Suma de ${plural(goal.cardCount, 'tarjeta', 'tarjetas')}. ` : ''}Reparto parejo entre las semanas que quedan hasta cada fecha límite. Es una propuesta: puedes pagar más o menos.</p>
+    </section>`;
+  } else {
+    weeksCard = `<div class="empty-note">${icon('info', 18)}<span>No pude armar un plan semanal: necesito una fecha límite vigente y un monto a pagar en tus estados.</span></div>`;
+  }
+  const cardsHtml = plan.cards.map((c) => {
+    const dl = daysLabel(c);
+    const target = c.targets[goalKey];
+    let body = '';
+    if (c.status === 'programable' && target) {
+      body = `<div class="plan-targets">
+          <div class="plan-target${goalKey === 'current' ? ' is-active' : ''}"><span>Al corriente</span><strong>${c.targets.current ? fmtMoney(c.targets.current.amount) : '—'}</strong><small>${c.schedules.current ? `${plural(c.weeks, 'pago', 'pagos')} de ~${fmtMoney(c.schedules.current[0].amount)}` : 'No disponible'}</small></div>
+          <div class="plan-target${goalKey === 'noInterest' ? ' is-active' : ''}"><span>Sin intereses</span><strong>${c.targets.noInterest ? fmtMoney(c.targets.noInterest.amount) : '—'}</strong><small>${c.schedules.noInterest ? `${plural(c.weeks, 'pago', 'pagos')} de ~${fmtMoney(c.schedules.noInterest[0].amount)}` : 'No disponible'}</small></div>
+        </div>
+        <ul class="plan-parts">${(target.parts || []).map((p) => `<li><span>${esc(p.label)}</span><strong>${fmtMoney(p.amount)}</strong></li>`).join('')}</ul>
+        <p class="scenario-note">${c.separateMsi && c.msiMonthly > 0 ? `Tu estado separa el pago mínimo de la mensualidad de MSI (${fmtMoney(c.msiMonthly)}); la sumamos donde corresponde para no quedarnos cortos.` : 'Tu estado no separa el pago mínimo de los MSI; usamos los montos tal como aparecen, sin sumar dos veces la cuota.'}${c.status === 'programable' && goalKey === 'current' && c.targets.noInterest ? ` Si pagas solo lo mínimo, el saldo que no cubras genera intereses.` : ''}</p>`;
+    } else if (c.status === 'vencida') {
+      body = `<div class="inline-warning">${icon('info', 16)}<span>La fecha límite de este estado ya pasó (${fmtDate(c.dueDate)}). No armo un plan semanal con una fecha vencida: si ya pagaste, importa un estado más reciente; si no, ponte al corriente lo antes posible.</span></div>`;
+    } else {
+      body = `<div class="empty-note">${icon('info', 18)}<span>No pude armar el plan de esta tarjeta porque falta la fecha límite o el monto a pagar en el estado.</span></div>`;
+    }
+    return `<section class="card plan-card">
+      <div class="plan-card-head">
+        <div class="card-id">${bankMark(c.bank)}<div><strong>${esc(c.label || 'Tarjeta')}</strong><span>Corte ${fmtDate(c.cutDate)} · límite ${c.dueDate ? fmtDate(c.dueDate) : 'sin fecha'}</span></div></div>
+        <span class="status-pill status-${dl.cls}">${esc(dl.text)}</span>
+      </div>
+      ${body}
+    </section>`;
+  }).join('');
+  return `<div class="plan-page">
+    <div class="page-heading">
+      <p class="eyebrow">Plan de pagos · ${PHASE}</p>
+      <h1 class="page-title">Paga a tiempo,<br><em>sin adivinar.</em></h1>
+      <p class="page-sub">Calculado con tus últimos estados. Sin capturar nada.</p>
+    </div>
+    ${toggle}
+    ${weeksCard}
+    <div class="section-head"><h2 class="section-title">Tus tarjetas</h2><span class="section-count">${plural(plan.cards.length, 'tarjeta', 'tarjetas')}</span></div>
+    ${cardsHtml}
+    <section class="card plan-note">
+      <div class="understand-head"><h3>¿Cómo se calcula?</h3>${tag('calculado')}</div>
+      <ul class="plan-howto">
+        <li><strong>Al corriente:</strong> pago mínimo + mensualidad de MSI cuando el estado los separa (BBVA lo hace con “Pago mínimo + diferidos a meses”).</li>
+        <li><strong>Sin intereses:</strong> pago para no generar intereses + la mensualidad de MSI del periodo, cuando el estado separa el mínimo.</li>
+        <li><strong>Semanas:</strong> repartimos el total en pagos parejos desde hoy hasta la fecha límite de cada tarjeta.</li>
+      </ul>
+      <p class="scenario-note">Estimado con tus últimos estados. No incluye compras posteriores al corte ni pagos hechos después del corte; eso se suma cuando leamos tu estado de débito. Si pagas solo el mínimo, el saldo que no cubras genera intereses.</p>
+    </section>
+  </div>`;
 }
 
 function renderDeudas() {
@@ -819,7 +912,7 @@ function renderDeudas() {
     </div>
     <div class="cards-list">${cardsHtml}</div>
     <button type="button" class="btn btn-soft btn-block" data-action="import-pdf">${icon('upload', 18)} Importar otro estado de cuenta</button>
-    <p class="fineprint">En esta fase leemos estados de crédito de Nu y BBVA. Los de débito y los demás bancos llegan en la Fase 1B.</p>`;
+    <p class="fineprint">En esta fase leemos estados de crédito de Nu y BBVA. Los de débito y los demás bancos llegan en lo que sigue de la Fase 1B.</p>`;
 }
 
 function renderCardDetail(card, statement) {
@@ -845,7 +938,7 @@ function renderCardDetail(card, statement) {
       <span class="history-amount">${fmtMoney(s.stateBalance)}</span>
     </a>`;
   }).join('');
-  const pastNote = sum.dueStatus === 'pasada' ? `<div class="inline-warning">${icon('info', 16)}<span>Según este estado, la fecha límite ya pasó. La app aún no sabe si lo pagaste; lo veremos al conciliar pagos en la Fase 1B.</span></div>` : '';
+  const pastNote = sum.dueStatus === 'pasada' ? `<div class="inline-warning">${icon('info', 16)}<span>Según este estado, la fecha límite ya pasó. La app aún no sabe si lo pagaste; lo veremos al conciliar pagos cuando leamos tu estado de débito.</span></div>` : '';
   return `<div class="page-heading detail-heading">
       <div class="detail-title-row">${bankMark(card.bank, 'lg')}<div><p class="eyebrow">Tarjeta de crédito</p><h1 class="page-title page-title-sm">${esc(cardLabel(card))}</h1></div></div>
       <p class="page-sub">${isLatest ? 'Estado más reciente' : 'Estado anterior'} · corte ${fmtDate(sum.cutDate)}${getVal(statement, 'periodStart') ? ` · periodo del ${fmtDate(getVal(statement, 'periodStart'))} al ${fmtDate(getVal(statement, 'periodEnd'))}` : ''}</p>
@@ -934,7 +1027,7 @@ function renderAjustes() {
     <section class="card settings-card">
       <h2 class="card-title">Privacidad y seguridad</h2>
       <ul class="privacy-list">
-        <li>${icon('lock', 18)}<span><strong>Todo se procesa en tu teléfono.</strong> En la Fase 1A no hay servidores ni IA en la nube: tu PDF no se sube a ningún lado.</span></li>
+        <li>${icon('lock', 18)}<span><strong>Todo se procesa en tu teléfono.</strong> En esta versión no hay servidores ni IA en la nube: tu PDF no se sube a ningún lado.</span></li>
         <li>${icon('shield', 18)}<span><strong>Sin contraseñas bancarias.</strong> No hay conexión automática con tu banco.</span></li>
         <li>${icon('file', 18)}<span><strong>El PDF original no se guarda.</strong> Solo los campos extraídos y sus líneas de fuente.</span></li>
         <li>${icon('archive', 18)}<span><strong>El respaldo no incluye PDFs.</strong> Guárdalo en un lugar seguro; no va cifrado en esta versión.</span></li>
@@ -943,8 +1036,8 @@ function renderAjustes() {
     </section>
     <section class="card settings-card">
       <h2 class="card-title">Acerca de Mi Semana</h2>
-      <p>Estás en la <strong>Fase 1A</strong> (versión ${APP_VERSION}). Lee estados de crédito de Nu y BBVA y arma tu situación de deuda.</p>
-      <p class="muted">Lo siguiente: estados de débito, presupuesto automático, plan de pagos, MSI reconstruidos, contratos detectados e IA que entiende tu situación.</p>
+      <p>Estás en la <strong>Fase 1B</strong> (versión ${APP_VERSION}). Lee estados de crédito de Nu y BBVA, arma tu situación de deuda y tu plan semanal de pagos.</p>
+      <p class="muted">Lo siguiente: estados de débito, ingreso conservador, presupuesto automático de caja, conciliación, contratos detectados e IA que entiende tu situación (Fase 4).</p>
       <p class="fineprint fineprint-left">Para instalarla en tu teléfono: en Chrome o Edge, menú ⋮ → <em>Agregar a pantalla de inicio</em> o <em>Instalar app</em>.</p>
       <p class="fineprint fineprint-left">Lector local: ${PARSER_VERSION} · App: ${APP_VERSION} · Sin conexión con bancos.</p>
       <a class="btn btn-soft btn-block" href="./update.html">${icon('download', 18)} Forzar actualización de la app</a>
@@ -984,7 +1077,7 @@ function renderReview() {
       ${errorBanner}
       <div class="section-head"><h2 class="section-title">Datos detectados</h2><span class="section-count">${bank.name}</span></div>
       <section class="card">
-        ${isEditing ? `<form id="reviewForm" novalidate>${renderEditForm(parsed.fields)}</form><p class="fineprint fineprint-left">Lo que cambies aquí quedará marcado como <strong>Corregido</strong>. Los MSI y cargos recurrentes se afinan en la Fase 1B si hiciera falta.</p>` : summaryFields}
+        ${isEditing ? `<form id="reviewForm" novalidate>${renderEditForm(parsed.fields)}</form><p class="fineprint fineprint-left">Lo que cambies aquí quedará marcado como <strong>Corregido</strong>. Los MSI y cargos recurrentes se afinan en lo que sigue de la Fase 1B si hiciera falta.</p>` : summaryFields}
         ${!isEditing ? renderSources(parsed.fields) : ''}
       </section>
       <div class="section-head"><h2 class="section-title">Meses sin intereses</h2><span class="section-count">${plans.length ? plural(plans.length, 'plan', 'planes') : 'Sin MSI'}</span></div>
@@ -1026,6 +1119,7 @@ function renderAppView() {
       } else content = renderDeudas();
     } else content = renderDeudas();
   } else if (tab === 'memoria') content = renderMemoria();
+  else if (tab === 'plan') content = renderPlan();
   else if (tab === 'ajustes') content = renderAjustes();
   else content = renderHome();
   return `${demoBanner()}${header}<main class="page">${content}</main>${bottomNav(activeTab)}`;
@@ -1055,7 +1149,7 @@ function render({ keepScroll = false } = {}) {
 function parseHash() {
   const raw = (location.hash || '#situacion').replace(/^#\/?/, '');
   const parts = raw.split('/').filter(Boolean).map((p) => { try { return decodeURIComponent(p); } catch { return p; } });
-  const tab = ['situacion', 'deudas', 'memoria', 'ajustes', 'revisar'].includes(parts[0]) ? parts[0] : 'situacion';
+  const tab = ['situacion', 'plan', 'deudas', 'memoria', 'ajustes', 'revisar'].includes(parts[0]) ? parts[0] : 'situacion';
   if (tab === 'deudas' && parts[1]) return { tab, cardId: parts[1], statementId: parts[2] || null };
   if (tab === 'revisar') return { tab: 'revisar' };
   return { tab };
@@ -1075,7 +1169,7 @@ async function sha256Hex(buffer) {
 function guardPdfFile(file) {
   if (!file) return 'No se eligió ningún archivo.';
   const nameOk = /\.pdf$/i.test(file.name || '');
-  if (!nameOk && file.type !== 'application/pdf') return 'Ese archivo no parece un PDF. En la Fase 1A solo leemos estados de cuenta en PDF.';
+  if (!nameOk && file.type !== 'application/pdf') return 'Ese archivo no parece un PDF. En esta versión solo leemos estados de cuenta en PDF.';
   if (file.size > MAX_PDF_BYTES) return 'El PDF pesa más de 25 MB. Prueba con el estado de cuenta de un solo mes.';
   return null;
 }
@@ -1453,6 +1547,10 @@ async function handleAction(action, el) {
     case 'cancel-review': cancelReview(); break;
     case 'toggle-review-edit': setReviewEdit(!state.reviewEdit); break;
     case 'save-review': await saveReview(); break;
+    case 'set-plan-goal':
+      state.planGoal = el.getAttribute('data-goal') === 'noInterest' ? 'noInterest' : 'current';
+      render({ keepScroll: true });
+      break;
     case 'edit-statement': await editStatement(el.getAttribute('data-statement-id')); break;
     case 'delete-statement': await deleteStatement(el.getAttribute('data-statement-id')); break;
     default: break;

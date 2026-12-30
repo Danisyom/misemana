@@ -824,3 +824,115 @@ export function daysFromISO(dateISO) {
   if (!m) return null;
   return Math.round(Date.parse(`${dateISO}T00:00:00Z`) / 86400000);
 }
+
+// ---------- Plan semanal de pagos (Fase 1B) ----------
+
+function round2(n) { return Math.round((Number(n) + Number.EPSILON) * 100) / 100; }
+
+function addDaysISO(iso, days) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''));
+  if (!m) return null;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + days));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+
+/**
+ * Arma el plan semanal de pagos a tarjetas con los últimos estados (uno por tarjeta).
+ * Dos metas:
+ *  - current ("Al corriente"): pago mínimo + mensualidad MSI cuando el estado los separa
+ *    ("Pago mínimo + diferidos a meses" en BBVA); si no, el pago mínimo tal como aparece.
+ *  - noInterest ("Sin intereses"): pago para no generar intereses + mensualidad MSI del periodo
+ *    cuando el estado separa el mínimo; si no, el pago para no generar intereses tal cual.
+ * El total se reparte parejo en semanas desde todayISO hasta la fecha límite de cada tarjeta.
+ * Es una propuesta: no registra pagos ni incluye compras posteriores al corte.
+ */
+export function buildPaymentPlan(statements, todayISO) {
+  const cards = (statements || []).map((st) => {
+    const sum = summarizeStatement(st, todayISO);
+    const plans = sum.msi.plans || [];
+    const msiMonthly = round2(plans.reduce((acc, p) => acc + (p.cuota != null ? p.cuota : 0), 0));
+    const hasMsi = plans.length > 0 && msiMonthly > 0;
+    // BBVA separa el mínimo de la mensualidad MSI: "Pago mínimo + diferidos a meses".
+    const separateMsi = sum.minimumPlusDeferred != null;
+    const minimumRaw = sum.minimum;
+    const noInterestRaw = sum.noInterest ?? sum.stateBalance;
+    let minimumTarget = null;
+    let noInterestTarget = null;
+    const minimumParts = [];
+    const noInterestParts = [];
+    if (separateMsi) {
+      minimumTarget = sum.minimumPlusDeferred;
+      if (minimumRaw != null) minimumParts.push({ label: 'Pago mínimo', amount: minimumRaw });
+      if (hasMsi) minimumParts.push({ label: 'Mensualidad MSI', amount: msiMonthly });
+      if (!minimumParts.length) minimumParts.push({ label: 'Pago mínimo + diferidos a meses', amount: minimumTarget });
+      if (noInterestRaw != null) {
+        noInterestTarget = round2(noInterestRaw + (hasMsi ? msiMonthly : 0));
+        noInterestParts.push({ label: 'Pago para no generar intereses', amount: noInterestRaw });
+        if (hasMsi) noInterestParts.push({ label: 'Mensualidad MSI', amount: msiMonthly });
+      }
+    } else {
+      minimumTarget = minimumRaw;
+      noInterestTarget = noInterestRaw;
+      if (minimumRaw != null) minimumParts.push({ label: 'Pago mínimo (según el estado)', amount: minimumRaw });
+      if (noInterestTarget != null) noInterestParts.push({ label: 'Pago para no generar intereses', amount: noInterestTarget });
+    }
+    if (minimumTarget != null && noInterestTarget != null && noInterestTarget < minimumTarget) noInterestTarget = minimumTarget;
+
+    const daysToDue = sum.daysToDue;
+    const status = sum.dueDate == null || daysToDue == null ? 'sin-fecha' : daysToDue < 0 ? 'vencida' : 'programable';
+    const weeks = status === 'programable' ? Math.max(1, Math.min(12, Math.ceil((daysToDue + 1) / 7))) : null;
+    const makeSchedule = (amount) => {
+      if (weeks == null || amount == null) return null;
+      const base = Math.floor((amount / weeks) * 100) / 100;
+      const out = [];
+      let acc = 0;
+      for (let i = 0; i < weeks; i++) {
+        const value = i === weeks - 1 ? round2(amount - acc) : base;
+        acc = round2(acc + value);
+        out.push({
+          index: i + 1,
+          startISO: addDaysISO(todayISO, i * 7),
+          endISO: addDaysISO(todayISO, i * 7 + 6),
+          amount: value,
+          cumulative: acc,
+        });
+      }
+      return out;
+    };
+    return {
+      id: st.id || null, cardId: st.cardId || null, statementId: st.id || null,
+      label: st.label || null, bank: st.bank || null, last4: st.last4 || null,
+      cutDate: sum.cutDate, dueDate: sum.dueDate, daysToDue, dueStatus: sum.dueStatus, status, weeks,
+      msiMonthly: hasMsi ? msiMonthly : 0, separateMsi,
+      minimum: minimumRaw, noInterest: noInterestRaw, minimumPlusDeferred: sum.minimumPlusDeferred,
+      targets: {
+        current: minimumTarget == null ? null : { amount: round2(minimumTarget), parts: minimumParts },
+        noInterest: noInterestTarget == null ? null : { amount: round2(noInterestTarget), parts: noInterestParts },
+      },
+      schedules: {
+        current: status === 'programable' ? makeSchedule(minimumTarget) : null,
+        noInterest: status === 'programable' ? makeSchedule(noInterestTarget) : null,
+      },
+    };
+  });
+
+  const buildGoal = (key) => {
+    const active = cards.filter((c) => c.schedules[key] && c.schedules[key].length);
+    const total = round2(active.reduce((s, c) => s + c.targets[key].amount, 0));
+    const maxWeeks = active.reduce((m, c) => Math.max(m, c.schedules[key].length), 0);
+    const schedule = [];
+    let cumulative = 0;
+    for (let i = 0; i < maxWeeks; i++) {
+      const amount = round2(active.reduce((s, c) => s + (c.schedules[key][i]?.amount || 0), 0));
+      cumulative = round2(cumulative + amount);
+      schedule.push({ index: i + 1, startISO: addDaysISO(todayISO, i * 7), endISO: addDaysISO(todayISO, i * 7 + 6), amount, cumulative });
+    }
+    return { key, total, weeks: maxWeeks, schedule, cardCount: active.length };
+  };
+
+  return {
+    updatedAt: todayISO,
+    cards,
+    goals: { current: buildGoal('current'), noInterest: buildGoal('noInterest') },
+  };
+}
