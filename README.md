@@ -51,6 +51,7 @@ También puedes usar **Ajustes → Forzar actualización de la app** (hace lo mi
 ## Privacidad
 
 - El PDF se procesa en tu teléfono; **no se sube a ningún servidor** y **no se guarda**.
+- **No hay servidor central ni cuentas de usuario.** Cada persona importa sus propios estados dentro de su app; los datos no se envían al desarrollador ni a terceros.
 - Solo se conservan los campos extraídos, los MSI, los cargos recurrentes, las líneas de fuente (redactadas) y, si importas estados de débito, los movimientos (fecha, descripción, monto y categoría) para tu caja.
 - No se piden credenciales bancarias ni número completo de tarjeta.
 - El respaldo no incluye los PDFs originales. En esta versión no va cifrado; guárdalo en un lugar seguro.

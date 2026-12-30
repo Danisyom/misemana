@@ -268,7 +268,7 @@ export function extractLast4(text) {
     // "Número de tarjeta: 5555444433333905" (se toman los últimos 4) o
     // "Tarjeta titular: XXXXXXXXXXXX3905".
     /(?:n[uú]mero\s+de\s+tarjeta|tarjeta\s+titular|tarjeta(?:\s+nu)?(?:\s+de\s+cr[eé]dito)?|terminaci[oó]n)\s*[:\-]?\s*(?:[*xX•·]{2,}\s*)?(\d{4,19})(?!\d)/i,
-    // "Número de tarjeta: XXXX-XXXX-XXXX-6685" (Nu enmascara con guiones).
+    // "Número de tarjeta: XXXX-XXXX-XXXX-7777" (Nu enmascara con guiones).
     /(?:[xX*•·]{2,}[\s-]*){2,}(\d{4})(?!\d)/,
     /(?:[*xX•·]{2,}\s*)(\d{4})(?!\d)/,
     /(?:n[uú]mero\s+de\s+cuenta|cuenta)\s*[:\-]?\s*(?:[*xX•·]{2,}\s*)?(\d{4,19})(?!\d)/i,
