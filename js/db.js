@@ -136,6 +136,7 @@ export async function mergeBackup(backup) {
   // Preferencias locales que no deben perderse al fusionar (replaceAll limpia meta).
   const savingsRate = await getMeta('savingsRate', 0);
   const currentPayments = await getMeta('cardPayments', []);
+  const currentDismissals = await getMeta('paymentDismissals', []);
   const current = { cards: [...cards], statements: [...statements], events: [...events], accounts: [...accounts], transactions: [...transactions] };
   const cardIdMap = new Map();
   const cardIdByKey = (bank, last4) => `${bank}|${last4 || 'sin-terminacion'}`;
@@ -222,6 +223,7 @@ export async function mergeBackup(backup) {
     if (!prev || String(p.paidAt || '') >= String(prev.paidAt || '')) paymentsByStatement.set(p.statementId, p);
   }
   const mergedPayments = [...paymentsByStatement.values()].filter((p) => current.statements.some((s) => s.id === p.statementId));
+  const mergedDismissals = [...new Set([...(Array.isArray(currentDismissals) ? currentDismissals : []), ...(Array.isArray(backup.paymentDismissals) ? backup.paymentDismissals : [])].filter((k) => typeof k === 'string'))].slice(0, 500);
   await replaceAll({
     appMode: 'real',
     cards: current.cards,
@@ -229,7 +231,7 @@ export async function mergeBackup(backup) {
     events: current.events,
     accounts: current.accounts,
     transactions: current.transactions,
-    meta: { savingsRate, cardPayments: mergedPayments },
+    meta: { savingsRate, cardPayments: mergedPayments, paymentDismissals: mergedDismissals },
   });
   return { addedCards, addedStatements, addedEvents, addedAccounts, addedTransactions };
 }

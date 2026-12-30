@@ -6,7 +6,7 @@ import {
   parseStatementText, summarizeStatement, aggregateRecurring, computeIssues,
   getField, formatSpanishDate, msiSummary, parseAmount, parseDate,
   PARSER_VERSION, buildPaymentPlan, detectStatementKind, parseDebitStatementText,
-  analyzeDebitActivity, DEBIT_CATEGORY_LABELS, buildWeeklyBudget, applyPaidCards,
+  analyzeDebitActivity, DEBIT_CATEGORY_LABELS, buildWeeklyBudget, applyPaidCards, suggestCardPayments,
 } from './parser.js';
 import { buildDemoText, localISO } from './demo.js';
 import {
@@ -15,7 +15,7 @@ import {
 import { extractPdfText, isPasswordError } from './pdf-text.js';
 
 const PHASE = 'Fase 1B';
-const APP_VERSION = '0.6.0';
+const APP_VERSION = '0.7.0';
 const MONTHS_SHORT = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 
@@ -220,6 +220,7 @@ const state = {
   accounts: [],
   transactions: [],
   cardPayments: [],
+  paymentDismissals: [],
   events: [],
   route: { tab: 'situacion' },
   pending: null,
@@ -445,6 +446,8 @@ async function loadData() {
   const validStatementIds = new Set(state.statements.map((s) => s.id));
   state.cardPayments = (Array.isArray(savedPayments) ? savedPayments : [])
     .filter((p) => p && typeof p === 'object' && typeof p.statementId === 'string' && validStatementIds.has(p.statementId));
+  const savedDismissals = await getMeta('paymentDismissals', []);
+  state.paymentDismissals = (Array.isArray(savedDismissals) ? savedDismissals : []).filter((k) => typeof k === 'string').slice(0, 500);
 }
 async function addEvent(type, summary, detail = {}) {
   const ev = { id: uid('ev'), ts: new Date().toISOString(), type, summary, detail };
@@ -479,6 +482,15 @@ function allPlans(entries) {
 function currentPlan(entries = latestEntries()) {
   const sts = entries.map(({ card, statement }) => ({ ...statement, label: cardLabel(card) }));
   return applyPaidCards(buildPaymentPlan(sts, todayISO()), state.cardPayments);
+}
+// Opciones para la conciliación: pagos ya aplicados (no se vuelven a proponer) y descartados.
+function reconciliationOptions() {
+  const appliedKeys = (state.cardPayments || []).filter((p) => p && p.source === 'debit' && p.debitKey).map((p) => p.debitKey);
+  return {
+    transactions: state.transactions || [],
+    dismissals: [...(state.paymentDismissals || []), ...appliedKeys],
+    goal: state.planGoal === 'noInterest' ? 'noInterest' : 'current',
+  };
 }
 
 // ---------- Formularios de estado ----------
@@ -782,7 +794,7 @@ function renderEmpty() {
       <section class="phase-note card">
         <div class="eyebrow">${PHASE} · lo que ya hace</div>
         <p>Lee estados de crédito de <strong>Nu y BBVA</strong> y de débito de <strong>BBVA, Banamex y Nu</strong>. Arma tu situación de deuda, tu plan semanal de pagos, tu caja y tu presupuesto semanal: ingreso detectado, gastos, compromisos y movimientos.</p>
-        <p class="muted">Lo siguiente: confirmación de contratos, conciliación fina de pagos y más formatos de banco.</p>
+        <p class="muted">Lo siguiente: confirmación de contratos, más formatos de banco y la IA que entiende tu situación (Fase 4).</p>
       </section>
       <p class="fineprint">¿Cómo consigo mi estado? En la app de tu banco: <em>Estado de cuenta → Descargar PDF</em>. Guárdalo y compártelo aquí. Si está protegido, te pediremos su contraseña solo para abrirlo.</p>
     </main>
@@ -838,7 +850,9 @@ function renderHome() {
     const payment = paidMap.get(statement.id);
     const noInterest = sum.noInterest ?? sum.stateBalance;
     const pastNote = payment
-      ? `<div class="paid-note">${icon('check', 16)}<span>Marcaste este periodo como pagado${payment.paidAt ? ` el ${fmtDate(payment.paidAt)}` : ''}. El estado sigue mostrando el saldo al corte; el siguiente estado confirmará el pago.</span></div>`
+      ? `<div class="paid-note">${icon('check', 16)}<span>${payment.source === 'debit'
+        ? `Se aplicó un pago de ${fmtMoney(payment.debitAmount ?? payment.amount ?? 0)} detectado en tu débito${payment.debitDate ? ` el ${fmtDate(payment.debitDate)}` : ''} a este periodo.`
+        : `Marcaste este periodo como pagado${payment.paidAt ? ` el ${fmtDate(payment.paidAt)}` : ''}.`} El estado sigue mostrando el saldo al corte; el siguiente estado confirmará el pago.</span></div>`
       : (sum.dueStatus === 'pasada'
         ? `<div class="inline-warning">${icon('info', 16)}<span>Según este estado, la fecha límite ya pasó. La app aún no sabe si lo pagaste: todavía no concilia pagos con tarjeta. Si ya pagaste, márcalo en Plan o importa un estado más reciente.</span></div>`
         : '');
@@ -899,6 +913,12 @@ function renderHome() {
       <p class="plan-teaser-sub">Marcaste como pagadas ${plural(plan.paidCount, 'tarjeta', 'tarjetas')} de este periodo. No te queda pago pendiente en el plan.</p>
     </section>`;
   }
+  const homeSuggestions = suggestCardPayments(plan, reconciliationOptions());
+  if (homeSuggestions.length) {
+    const hint = `<p class="plan-recon-hint">${icon('info', 14)}<span>${plural(homeSuggestions.length, 'pago detectado en tu débito por conciliar', 'pagos detectados en tu débito por conciliar')}. <a class="text-link" href="#plan" data-nav="#plan">Revisar en Plan ${icon('chevronRight', 14)}</a></span></p>`;
+    if (planTeaser) planTeaser = planTeaser.replace('</section>', `${hint}</section>`);
+    else planTeaser = `<section class="card plan-teaser"><div class="plan-teaser-head"><h3>Tu plan de pagos</h3><a class="text-link" href="#plan" data-nav="#plan">Ver plan ${icon('chevronRight', 16)}</a></div>${hint}</section>`;
+  }
   let budgetTeaser = '';
   if (cfHome) {
     const goalHome = state.planGoal === 'noInterest' ? 'noInterest' : 'current';
@@ -957,7 +977,7 @@ function renderHome() {
     ${issuesBlock}
     <div class="phase-footer card">
       <div class="eyebrow">${PHASE} · siguiente paso</div>
-      <p>Ya tienes plan, caja y presupuesto semanal, con las fechas de tus estados a la vista. Siguen la conciliación de pagos con tarjeta, la confirmación de contratos y más formatos de banco.</p>
+      <p>Ya tienes plan, caja y presupuesto semanal, con las fechas de tus estados a la vista. La app también revisa los pagos a tarjeta de tu débito y te los propone cuando coinciden con tu plan. Siguen la confirmación de contratos, más formatos de banco y la IA que entiende tu situación (Fase 4).</p>
     </div>`;
 }
 
@@ -1085,6 +1105,7 @@ function renderCaja() {
   const windowLabel = cf.windowStart && cf.windowEnd ? `${fmtDate(cf.windowStart)} – ${fmtDate(cf.windowEnd)}` : 'sin movimientos';
   const dataEnd = cf.windowEnd || latestISO(accounts.map((a) => a.cutDate));
   const dataFresh = freshnessOf(dataEnd);
+  const cajaSuggestions = suggestCardPayments(plan, reconciliationOptions());
   if (!accounts.length) {
     return `<div class="page-heading">
         <p class="eyebrow">Tu caja · ${PHASE}</p>
@@ -1175,6 +1196,11 @@ function renderCaja() {
       title: `Datos hasta el ${fmtDate(dataEnd)} · ${esc(dataFresh.age)}`,
       body: `<p>Hoy es ${fmtDate(todayISO())}. La app lee tus estados y no se conecta a tu banco: los movimientos, gastos e ingreso posteriores al ${fmtDate(dataEnd)} no están incluidos. Los saldos de cada cuenta son al día de corte, no de hoy; puedes actualizarlos tú más abajo.</p>`,
     }) : ''}
+    ${cajaSuggestions.length ? `<section class="card recon-banner">
+      <span class="recon-ico">${icon('deudas', 18)}</span>
+      <div class="recon-banner-main"><strong>${plural(cajaSuggestions.length, 'pago a tarjeta detectado', 'pagos a tarjeta detectados')} en tu débito</strong><span>Coincide${cajaSuggestions.length === 1 ? '' : 'n'} con ${cajaSuggestions.length === 1 ? 'el pago' : 'pagos'} de tu plan. Revísalo${cajaSuggestions.length === 1 ? '' : 's'} en Plan y aplícalo${cajaSuggestions.length === 1 ? '' : 's'} para actualizar tu presupuesto.</span></div>
+      <button type="button" class="btn btn-small btn-soft" data-nav="#plan">Revisar en Plan</button>
+    </section>` : ''}
     <section class="hero-card">
       <div class="hero-glow" aria-hidden="true"></div>
       <div class="hero-top"><span class="hero-label">Ingreso semanal detectado</span><span class="hero-chip">${inc ? 'Calculado' : 'No detectado'}</span></div>
@@ -1204,9 +1230,43 @@ function renderCaja() {
     ${accountsHtml}
     <div class="phase-footer card">
       <div class="eyebrow">${PHASE} · siguiente paso</div>
-      <p>Ya tienes tu ingreso, tus gastos, tu plan de pagos y tu presupuesto semanal, con las fechas de tus estados a la vista y tu saldo actual opcional. Lo siguiente es conciliar los pagos a tarjetas, confirmar contratos y sumar más formatos de banco.</p>
+      <p>Ya tienes tu ingreso, tus gastos, tu plan de pagos y tu presupuesto semanal, con las fechas de tus estados a la vista y tu saldo actual opcional. Ahora la app también te propone los pagos a tarjeta que detecta en tu débito. Lo siguiente es confirmar contratos y sumar más formatos de banco.</p>
     </div>
   </div>`;
+}
+
+function renderDebitReconciliation({ suggestions = [], cardPayments = [], applied = [] } = {}) {
+  if (!cardPayments.length && !applied.length) return '';
+  const pending = suggestions.length;
+  const rows = suggestions.map((s) => {
+    const acct = `${bankName(s.bank)} débito${s.accountLast4 ? ` •••• ${s.accountLast4}` : ''}`;
+    const one = s.candidates.length === 1;
+    const c = s.candidates[0];
+    const match = one
+      ? `Coincide con el pago <strong>${esc(s.matchLabel.toLowerCase())}</strong> de <strong>${esc(c.label)}</strong> (corte ${fmtDate(c.cutDate)}): ${fmtMoney(c.targetAmount)}.`
+      : `Coincide con ${plural(s.candidates.length, 'tarjeta', 'tarjetas')} de tu plan. Elige a cuál aplicarlo:`;
+    return `<div class="recon-row">
+      <span class="recon-ico">${icon('deudas', 18)}</span>
+      <div class="recon-main">
+        <div class="recon-title">Pago de ${fmtMoney(s.amount)} · ${fmtDate(s.date)}</div>
+        <div class="recon-sub">${esc(s.description)} · ${esc(acct)}</div>
+        <p class="recon-match">${match}</p>
+        <div class="recon-actions">
+          ${s.candidates.map((cand) => `<button type="button" class="btn btn-small btn-primary" data-action="apply-detected-payment" data-key="${esc(s.key)}" data-statement-id="${esc(cand.statementId)}">Aplicar a ${esc(cand.label)}</button>`).join('')}
+          <button type="button" class="btn btn-small btn-secondary" data-action="dismiss-detected-payment" data-key="${esc(s.key)}">No corresponde</button>
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+  const appliedCount = applied.length;
+  const emptyHtml = `<div class="empty-note">${icon('info', 18)}<span>${appliedCount
+    ? `No hay pagos nuevos por conciliar. ${plural(appliedCount, 'pago ya aplicado', 'pagos ya aplicados')} aparece${appliedCount === 1 ? '' : 'n'} como Pagado en tus tarjetas; el resto de pagos que encontré son anteriores al corte o no coinciden con el monto del periodo.`
+    : 'Revisé los pagos a tarjeta de tus estados de débito y <strong>no hay pagos nuevos por conciliar</strong>: son anteriores al corte de tu tarjeta (ya están reflejados en tu estado) o no coinciden con el monto del periodo.'}</span></div>`;
+  return `<div class="section-head"><h2 class="section-title">Pagos detectados en tu débito</h2><span class="section-count">${pending ? `${pending} por conciliar` : 'Sin pendientes'}</span></div>
+    <section class="card recon-card">
+      ${pending ? rows : emptyHtml}
+      <p class="recon-foot">Solo tomo movimientos que tu estado de débito marca como pago a tarjeta y que son posteriores al corte. Si aplicas uno, la tarjeta deja de contar en el plan y el presupuesto; puedes deshacerlo en la tarjeta. La app no verifica el pago con el banco.</p>
+    </section>`;
 }
 
 function renderPlan() {
@@ -1227,6 +1287,9 @@ function renderPlan() {
   const goal = plan.goals[goalKey];
   const planLatest = latestISO(plan.cards.map((c) => c.cutDate));
   const planFresh = freshnessOf(planLatest);
+  const debitCardPayments = (state.transactions || []).filter((t) => t && t.category === 'card_payment' && t.amount < 0);
+  const debitSuggestions = suggestCardPayments(plan, reconciliationOptions());
+  const appliedDebitPayments = (state.cardPayments || []).filter((p) => p && p.source === 'debit');
   const names = { current: 'Al corriente', noInterest: 'Sin intereses' };
   const descriptions = {
     current: 'Cubre lo mínimo que pide tu estado para no caer en mora: el pago mínimo y la mensualidad de tus compras a meses (cuando el estado los separa, como BBVA).',
@@ -1260,8 +1323,11 @@ function renderPlan() {
     const target = c.targets[goalKey];
     const payment = payMap.get(c.statementId);
     const markBtn = `<button type="button" class="btn btn-small btn-soft btn-block plan-paid-btn" data-action="mark-card-paid" data-statement-id="${esc(c.statementId)}">${icon('check', 15)} Ya pagué esta tarjeta</button>`;
-    const paidBlock = `<div class="paid-note">${icon('check', 16)}<span>Marcaste este periodo como pagado${payment?.paidAt ? ` el ${fmtDate(payment.paidAt)}` : ''}. No se cuenta en tu plan semanal ni en tu presupuesto. El saldo al corte sigue siendo el del estado hasta el próximo corte.</span></div>
-      <button type="button" class="btn btn-small btn-secondary btn-block plan-paid-btn" data-action="unmark-card-paid" data-statement-id="${esc(c.statementId)}">Deshacer “ya pagué”</button>`;
+    const paidFromDebit = payment?.source === 'debit';
+    const paidBlock = `<div class="paid-note">${icon('check', 16)}<span>${paidFromDebit
+      ? `Detecté un pago de ${fmtMoney(payment.debitAmount ?? payment.amount ?? 0)} en tu débito${payment.debitDate ? ` el ${fmtDate(payment.debitDate)}` : ''} y lo apliqué a este periodo${payment.paidAt ? ` (${fmtDate(payment.paidAt)})` : ''}.`
+      : `Marcaste este periodo como pagado${payment?.paidAt ? ` el ${fmtDate(payment.paidAt)}` : ''}.`} No se cuenta en tu plan semanal ni en tu presupuesto. El saldo al corte sigue siendo el del estado hasta el próximo corte.</span></div>
+      <button type="button" class="btn btn-small btn-secondary btn-block plan-paid-btn" data-action="unmark-card-paid" data-statement-id="${esc(c.statementId)}">${paidFromDebit ? 'Deshacer pago aplicado' : 'Deshacer “ya pagué”'}</button>`;
     let body = '';
     if (c.paid) {
       body = paidBlock;
@@ -1298,6 +1364,7 @@ function renderPlan() {
       title: `Plan con estados al ${fmtDate(planLatest)} · ${esc(planFresh.age)}`,
       body: `<p>Hoy es ${fmtDate(todayISO())}. El plan usa los montos de tus últimos estados: no incluye compras posteriores al corte. Si ya pagaste una tarjeta de este periodo, márcala abajo como pagada y dejará de contar en el plan y en tu presupuesto. Si hiciste compras nuevas, importa tu estado más reciente para recalcularlo.</p>`,
     })}
+    ${renderDebitReconciliation({ suggestions: debitSuggestions, cardPayments: debitCardPayments, applied: appliedDebitPayments })}
     ${toggle}
     ${weeksCard}
     <div class="section-head"><h2 class="section-title">Tus tarjetas</h2><span class="section-count">${plural(plan.cards.length, 'tarjeta', 'tarjetas')}${plan.paidCount ? ` · ${plan.paidCount} ${plan.paidCount === 1 ? 'pagada' : 'pagadas'}` : ''}</span></div>
@@ -1308,6 +1375,7 @@ function renderPlan() {
         <li><strong>Al corriente:</strong> pago mínimo + mensualidad de MSI cuando el estado los separa (BBVA lo hace con “Pago mínimo + diferidos a meses”).</li>
         <li><strong>Sin intereses:</strong> pago para no generar intereses + la mensualidad de MSI del periodo, cuando el estado separa el mínimo.</li>
         <li><strong>Semanas:</strong> repartimos el total en pagos parejos desde hoy hasta la fecha límite de cada tarjeta.</li>
+        <li><strong>Pagos detectados:</strong> si tus estados de débito traen pagos a tarjeta posteriores al corte, te los propongo cuando el monto coincide con el pago del periodo (Al corriente o Sin intereses); tú decides si los aplicas.</li>
       </ul>
       <p class="scenario-note">Estimado con tus últimos estados${planLatest ? ` (cortes hasta el ${fmtDate(planLatest)}, ${esc(planFresh.age)})` : ''}. No incluye compras posteriores al corte. Si ya pagaste una tarjeta de este periodo, márcala como pagada para que deje de contar; si hiciste compras nuevas, importa tu estado más reciente para recalcular el plan. “Ya pagué” es una declaración tuya: la app no verifica el pago con el banco. Si pagas solo el mínimo, el saldo que no cubras genera intereses.</p>
     </section>
@@ -1460,8 +1528,8 @@ function renderAjustes() {
     </section>
     <section class="card settings-card">
       <h2 class="card-title">Acerca de Mi Semana</h2>
-      <p>Estás en la <strong>Fase 1B</strong> (versión ${APP_VERSION}). Lee estados de crédito de Nu y BBVA y de débito de BBVA, Banamex y Nu; arma tu situación de deuda, tu plan semanal de pagos, tu caja y tu presupuesto semanal (ingreso − ahorro − plan − compromisos − gastos).</p>
-      <p class="muted">Lo siguiente: confirmación de contratos, conciliación fina de pagos, más formatos y la IA que entiende tu situación (Fase 4).</p>
+      <p>Estás en la <strong>Fase 1B</strong> (versión ${APP_VERSION}). Lee estados de crédito de Nu y BBVA y de débito de BBVA, Banamex y Nu; arma tu situación de deuda, tu plan semanal de pagos, tu caja y tu presupuesto semanal (ingreso − ahorro − plan − compromisos − gastos), y te propone los pagos a tarjeta que detecta en tu débito.</p>
+      <p class="muted">Lo siguiente: confirmación de contratos, más formatos y la IA que entiende tu situación (Fase 4).</p>
       <p class="fineprint fineprint-left">Para instalarla en tu teléfono: en Chrome o Edge, menú ⋮ → <em>Agregar a pantalla de inicio</em> o <em>Instalar app</em>.</p>
       <p class="fineprint fineprint-left">Lector local: ${PARSER_VERSION} · App: ${APP_VERSION} · Sin conexión con bancos.</p>
       <a class="btn btn-soft btn-block" href="./update.html">${icon('download', 18)} Forzar actualización de la app</a>
@@ -1787,11 +1855,11 @@ async function persistParsed({ parsed, pdfHash = null, isDemo = false, correctio
   const last4 = getField({ fields: parsed.fields }, 'last4');
   if (!isDemo && state.appMode === 'demo') {
     await clearAll();
-    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.events = []; state.appMode = 'empty';
+    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.paymentDismissals = []; state.events = []; state.appMode = 'empty';
   }
   if (isDemo) {
     await clearAll();
-    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.events = []; state.appMode = 'empty';
+    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.paymentDismissals = []; state.events = []; state.appMode = 'empty';
   }
   let card = state.cards.find((c) => c.bank === bank.code && (c.last4 || null) === (last4 || null));
   if (!card) {
@@ -1841,7 +1909,7 @@ async function persistDebitParsed({ parsed, pdfHash = null }) {
   const acc = parsed.account || {};
   if (state.appMode === 'demo') {
     await clearAll();
-    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.events = []; state.appMode = 'empty';
+    state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.paymentDismissals = []; state.events = []; state.appMode = 'empty';
   }
   const baseId = `acct-${bank.code}-${acc.last4 || 'sin-terminacion'}`;
   let account = state.accounts.find((a) => a.id === baseId) || state.accounts.find((a) => a.bank === bank.code && a.kind === 'debit' && (a.last4 || null) === (acc.last4 || null));
@@ -1953,7 +2021,7 @@ async function exportBackup() {
       app: 'mi-semana', backupVersion: 2, exportedAt: new Date().toISOString(),
       appMode: state.appMode === 'demo' ? 'demo' : 'real',
       cards: state.cards, statements: state.statements, accounts: state.accounts, transactions: state.transactions, events: state.events,
-      savingsRate: state.savingsRate, cardPayments: state.cardPayments,
+      savingsRate: state.savingsRate, cardPayments: state.cardPayments, paymentDismissals: state.paymentDismissals,
     };
     const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -1991,11 +2059,22 @@ function normalizeBackup(backup) {
   const validStatementIds = new Set(statements.map((s) => s.id));
   const cardPayments = (Array.isArray(backup.cardPayments) ? backup.cardPayments : [])
     .filter((p) => p && typeof p === 'object' && typeof p.statementId === 'string' && validStatementIds.has(p.statementId))
-    .map((p) => ({ statementId: p.statementId, cardId: typeof p.cardId === 'string' ? p.cardId : null, label: typeof p.label === 'string' ? p.label : null, cutDate: typeof p.cutDate === 'string' ? p.cutDate : null, dueDate: typeof p.dueDate === 'string' ? p.dueDate : null, paidAt: /^\d{4}-\d{2}-\d{2}$/.test(String(p.paidAt || '')) ? p.paidAt : null, amount: Number.isFinite(p.amount) ? p.amount : null }));
+    .map((p) => {
+      const out = { statementId: p.statementId, cardId: typeof p.cardId === 'string' ? p.cardId : null, label: typeof p.label === 'string' ? p.label : null, cutDate: typeof p.cutDate === 'string' ? p.cutDate : null, dueDate: typeof p.dueDate === 'string' ? p.dueDate : null, paidAt: /^\d{4}-\d{2}-\d{2}$/.test(String(p.paidAt || '')) ? p.paidAt : null, amount: Number.isFinite(p.amount) ? p.amount : null, source: p.source === 'debit' ? 'debit' : 'manual' };
+      if (out.source === 'debit') {
+        out.debitKey = typeof p.debitKey === 'string' ? p.debitKey : null;
+        out.debitDate = /^\d{4}-\d{2}-\d{2}$/.test(String(p.debitDate || '')) ? p.debitDate : null;
+        out.debitAmount = Number.isFinite(p.debitAmount) ? p.debitAmount : null;
+        out.debitBank = typeof p.debitBank === 'string' ? p.debitBank : null;
+        out.debitAccountLast4 = typeof p.debitAccountLast4 === 'string' ? p.debitAccountLast4 : null;
+      }
+      return out;
+    });
+  const paymentDismissals = (Array.isArray(backup.paymentDismissals) ? backup.paymentDismissals : []).filter((k) => typeof k === 'string').slice(0, 500);
   const sr = Number(backup.savingsRate);
   const savingsRate = [0, 10, 20, 30].includes(sr) ? sr : null;
   const appMode = backup.appMode === 'demo' ? 'demo' : ((cards.length || accounts.length) ? 'real' : 'empty');
-  return { ok: true, data: { appMode, cards, statements, accounts, transactions, events, cardPayments, savingsRate, exportedAt: typeof backup.exportedAt === 'string' ? backup.exportedAt : null } };
+  return { ok: true, data: { appMode, cards, statements, accounts, transactions, events, cardPayments, paymentDismissals, savingsRate, exportedAt: typeof backup.exportedAt === 'string' ? backup.exportedAt : null } };
 }
 async function onBackupSelected(file) {
   if (!file) return;
@@ -2034,7 +2113,7 @@ async function onBackupSelected(file) {
       showToast('Respaldo fusionado sin duplicar lo que ya tenías.');
     } else {
       showBusy('Restaurando respaldo', 'Reemplazando tus datos actuales…');
-      await replaceAll({ appMode: d.appMode, cards: d.cards, statements: d.statements, accounts: d.accounts, transactions: d.transactions, events: d.events, meta: { savingsRate: d.savingsRate != null ? d.savingsRate : state.savingsRate, cardPayments: d.appMode === 'demo' ? [] : d.cardPayments } });
+      await replaceAll({ appMode: d.appMode, cards: d.cards, statements: d.statements, accounts: d.accounts, transactions: d.transactions, events: d.events, meta: { savingsRate: d.savingsRate != null ? d.savingsRate : state.savingsRate, cardPayments: d.appMode === 'demo' ? [] : d.cardPayments, paymentDismissals: d.appMode === 'demo' ? [] : d.paymentDismissals } });
       if (d.appMode !== 'empty') await addEvent('backup_restore', 'Restauraste un respaldo (reemplazando lo anterior)', { cards: d.cards.length, statements: d.statements.length, accounts: d.accounts.length, transactions: d.transactions.length });
       hideBusy();
       await loadData();
@@ -2115,7 +2194,7 @@ async function deleteStatement(statementId) {
         // Sin tarjetas ni cuentas no hay nada que mostrar: volvemos al inicio y
         // limpiamos la memoria para no dejar eventos huérfanos.
         await clearAll();
-        state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.events = []; state.appMode = 'empty';
+        state.cards = []; state.statements = []; state.accounts = []; state.transactions = []; state.cardPayments = []; state.paymentDismissals = []; state.events = []; state.appMode = 'empty';
         go('#situacion');
         showToast('Estado eliminado. No quedan más datos.');
       } else {
@@ -2161,7 +2240,7 @@ async function markCardPaid(statementId) {
   });
   if (!ok) return;
   state.cardPayments = state.cardPayments.filter((p) => p.statementId !== statementId);
-  state.cardPayments.push({ statementId, cardId: card.cardId, label: card.label, amount, cutDate: card.cutDate, dueDate: card.dueDate, paidAt: todayISO() });
+  state.cardPayments.push({ statementId, cardId: card.cardId, label: card.label, amount, cutDate: card.cutDate, dueDate: card.dueDate, paidAt: todayISO(), source: 'manual' });
   await setMeta('cardPayments', state.cardPayments);
   await addEvent('payment_mark', `Marcaste como pagada ${cardLabel(entry.card)} (corte ${fmtDate(card.cutDate)})${amount != null ? ` · ${fmtMoney(amount)}` : ''}. Ya no cuenta en tu plan semanal.`, { statementId, cardId: card.cardId, amount });
   render({ keepScroll: true });
@@ -2176,6 +2255,37 @@ async function unmarkCardPaid(statementId) {
   await addEvent('payment_undo', `Deshiciste “ya pagué” de ${entry ? cardLabel(entry.card) : (payment.label || 'una tarjeta')} (corte ${fmtDate(payment.cutDate)}). Vuelve a contar en tu plan semanal.`, { statementId, cardId: payment.cardId });
   render({ keepScroll: true });
   showToast('Pago deshecho. La tarjeta vuelve a contar en tu plan.');
+}
+
+// Pagos detectados en débito: la app propone y la persona decide. Aplicar un pago
+// es como “ya pagué” pero con la fuente (movimiento de débito) y su fecha.
+async function applyDetectedPayment(key, statementId) {
+  const goalKey = state.planGoal === 'noInterest' ? 'noInterest' : 'current';
+  const suggestions = suggestCardPayments(currentPlan(), reconciliationOptions());
+  const s = suggestions.find((x) => x.key === key);
+  const cand = s?.candidates.find((c) => c.statementId === statementId);
+  if (!s || !cand) { render({ keepScroll: true }); return; }
+  state.cardPayments = state.cardPayments.filter((p) => p.statementId !== cand.statementId);
+  state.cardPayments.push({
+    statementId: cand.statementId, cardId: cand.cardId, label: cand.label, amount: cand.targetAmount,
+    cutDate: cand.cutDate, dueDate: cand.dueDate, paidAt: todayISO(),
+    source: 'debit', debitKey: s.key, debitDate: s.date, debitAmount: s.amount, debitBank: s.bank, debitAccountLast4: s.accountLast4,
+    appliedAt: new Date().toISOString(),
+  });
+  await setMeta('cardPayments', state.cardPayments);
+  await addEvent('payment_mark', `Aplicaste un pago de ${fmtMoney(s.amount)} detectado en tu débito (${fmtDate(s.date)}) a ${cand.label} (corte ${fmtDate(cand.cutDate)}). Ya no cuenta en tu plan semanal.`, { statementId: cand.statementId, cardId: cand.cardId, amount: s.amount, source: 'debit', debitKey: s.key });
+  render({ keepScroll: true });
+  showToast(`Pago aplicado a ${cand.label}. Ya no cuenta en tu plan.`);
+}
+async function dismissDetectedPayment(key) {
+  if (!key || state.paymentDismissals.includes(key)) return;
+  const goalKey = state.planGoal === 'noInterest' ? 'noInterest' : 'current';
+  const s = suggestCardPayments(currentPlan(), reconciliationOptions()).find((x) => x.key === key);
+  state.paymentDismissals = [...state.paymentDismissals, key].slice(-500);
+  await setMeta('paymentDismissals', state.paymentDismissals);
+  await addEvent('payment_dismiss', `Descartaste un pago detectado en tu débito${s ? ` (${fmtMoney(s.amount)} · ${fmtDate(s.date)})` : ''}. No se volverá a proponer.`, { debitKey: key });
+  render({ keepScroll: true });
+  showToast('Pago descartado. No se volverá a proponer.');
 }
 
 // Saldo actual declarado por la persona (opcional). No es una conexión bancaria:
@@ -2235,6 +2345,8 @@ async function handleAction(action, el) {
     case 'edit-current-balance': await editCurrentBalance(el.getAttribute('data-account-id')); break;
     case 'mark-card-paid': await markCardPaid(el.getAttribute('data-statement-id')); break;
     case 'unmark-card-paid': await unmarkCardPaid(el.getAttribute('data-statement-id')); break;
+    case 'apply-detected-payment': await applyDetectedPayment(el.getAttribute('data-key'), el.getAttribute('data-statement-id')); break;
+    case 'dismiss-detected-payment': await dismissDetectedPayment(el.getAttribute('data-key')); break;
     default: break;
   }
 }

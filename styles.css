@@ -544,6 +544,29 @@ button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visibl
 .tx-amount.is-out { color: var(--ink); }
 .tx-amount.is-in { color: var(--ok); }
 
+/* ---------- Conciliación de pagos detectados ---------- */
+.recon-card { padding: 15px 16px; }
+.recon-row { display: flex; align-items: flex-start; gap: 10px; padding: 11px 0; border-bottom: 1px solid var(--line); }
+.recon-row:last-of-type { border-bottom: 0; }
+.recon-ico { width: 34px; height: 34px; border-radius: 11px; background: var(--primary-soft); color: var(--primary); display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; margin-top: 1px; }
+.recon-main { min-width: 0; flex: 1; }
+.recon-title { font-size: 13.5px; font-weight: 750; line-height: 1.35; color: var(--ink); }
+.recon-sub { font-size: 10.5px; line-height: 1.45; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
+.recon-match { font-size: 11.5px; line-height: 1.5; color: var(--ink-soft); margin: 6px 0 0; }
+.recon-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 9px; }
+.recon-actions .btn { flex: 1 1 auto; }
+.recon-foot { font-size: 10.5px; line-height: 1.5; color: var(--muted); margin: 10px 0 0; padding-top: 10px; border-top: 1px dashed var(--line); }
+.recon-card > .empty-note { margin: 0; }
+.recon-banner { display: flex; align-items: center; gap: 10px; margin: 12px 0 0; padding: 12px 14px; border-left: 3px solid var(--primary); }
+.recon-banner .recon-ico { width: 32px; height: 32px; }
+.recon-banner-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.recon-banner-main strong { font-size: 12px; font-weight: 750; line-height: 1.35; }
+.recon-banner-main span { font-size: 10.5px; line-height: 1.45; color: var(--ink-soft); }
+.recon-banner .btn { flex-shrink: 0; }
+.plan-recon-hint { display: flex; align-items: flex-start; gap: 6px; font-size: 11px; line-height: 1.45; color: var(--ink-soft); background: var(--primary-soft); border-radius: 11px; padding: 8px 10px; margin: 9px 0 0; }
+.plan-recon-hint .ico { flex-shrink: 0; margin-top: 1px; color: var(--primary); }
+.plan-recon-hint .text-link { font-size: 11px; }
+
 /* ---------- Frescura de datos y saldo actual ---------- */
 .freshness-card { margin: 14px 0 2px; padding: 13px 15px; border-left: 3px solid var(--primary); background: var(--surface); }
 .freshness-card.is-stale { border-left-color: var(--accent); background: #FDF8EF; }

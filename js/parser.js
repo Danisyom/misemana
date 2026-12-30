@@ -994,6 +994,91 @@ export function applyPaidCards(plan, payments = []) {
   };
 }
 
+// ---------- Conciliación de pagos a tarjeta desde débito (Fase 1B) ----------
+
+function cardBankInDescription(description) {
+  const d = stripAccents(String(description || '')).toUpperCase();
+  if (/NUBANK|\bNU\b/.test(d)) return 'nu';
+  if (/BBVA/.test(d)) return 'bbva';
+  if (/BANAMEX|CITIBANAMEX/.test(d)) return 'banamex';
+  if (/REVOLUT/.test(d)) return 'revolut';
+  return null;
+}
+
+/** Firma estable de un movimiento de débito para no volver a proponerlo si se descartó. */
+export function debitPaymentKey(t) {
+  const d = stripAccents(String(t?.description || '')).toUpperCase().replace(/\s+/g, ' ').trim();
+  return `${t?.accountId || t?.bank || '?'}|${t?.date || ''}|${d}|${t?.amount ?? ''}`;
+}
+
+/**
+ * Propone pagos a tarjeta detectados en los estados de débito que coinciden con
+ * el pago del periodo actual de una tarjeta. Es una propuesta: la persona decide
+ * si lo aplica. Reglas conservadoras:
+ *  - solo movimientos que el estado clasifica como pago a tarjeta (no transferencias);
+ *  - el pago debe ser posterior al corte del estado de la tarjeta (si no, ya está
+ *    reflejado en el estado y no se aplica dos veces);
+ *  - el monto debe coincidir (±$1) con el pago Al corriente o Sin intereses de
+ *    la tarjeta; si no coincide, no se propone (se puede marcar a mano);
+ *  - se excluyen tarjetas ya pagadas y pagos descartados.
+ * Devuelve una propuesta por pago; si varias tarjetas coinciden, se listan todas
+ * para que la persona elija.
+ */
+export function suggestCardPayments(plan, { transactions = [], dismissals = [], appliedKeys = [], goal = 'current' } = {}) {
+  const cards = (plan?.cards || []).filter((c) => c && !c.paid);
+  const skipped = new Set([
+    ...(dismissals || []).filter((k) => typeof k === 'string'),
+    ...(appliedKeys || []).filter((k) => typeof k === 'string'),
+  ]);
+  const txs = (transactions || [])
+    .filter((t) => t && t.category === 'card_payment' && t.amount < 0)
+    .sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  const out = [];
+  const seen = new Set();
+  for (const t of txs) {
+    const key = debitPaymentKey(t);
+    if (seen.has(key) || skipped.has(key)) continue;
+    const amount = round2(Math.abs(t.amount));
+    const desc = stripAccents(String(t.description || '')).toUpperCase();
+    const bank = cardBankInDescription(t.description) || t.bank || null;
+    let cand = cards.filter((c) => !bank || c.bank === bank);
+    // Si la descripción trae la terminación de una tarjeta, nos quedamos con esa.
+    const byLast4 = cand.filter((c) => {
+      const l4 = String(c.last4 || '').replace(/\D/g, '');
+      return l4.length === 4 && new RegExp(`(?:^|\\D)${l4}(?:\\D|$)`).test(desc);
+    });
+    if (byLast4.length === 1) cand = byLast4;
+    const matches = [];
+    for (const c of cand) {
+      if (!c.cutDate || !(String(t.date) > String(c.cutDate))) continue;
+      // Si la meta es Sin intereses, solo un pago que cubra ese monto la cumple;
+      // un pago del mínimo no debe quitar la tarjeta del plan.
+      const order = goal === 'noInterest' ? ['noInterest'] : ['current', 'noInterest'];
+      const targets = [];
+      for (const k of order) {
+        const a = c.targets?.[k]?.amount;
+        if (a != null && Number.isFinite(a)) targets.push({ key: k, label: k === 'noInterest' ? 'Sin intereses' : 'Al corriente', amount: round2(a) });
+      }
+      const exact = targets.find((x) => Math.abs(amount - x.amount) <= 1);
+      if (!exact) continue;
+      matches.push({
+        statementId: c.statementId, cardId: c.cardId, label: c.label, bank: c.bank, last4: c.last4,
+        cutDate: c.cutDate, dueDate: c.dueDate, targetKey: exact.key, targetLabel: exact.label, targetAmount: exact.amount,
+        status: c.status,
+      });
+    }
+    if (!matches.length) continue;
+    matches.sort((a, b) => (a.targetKey === goal ? 0 : 1) - (b.targetKey === goal ? 0 : 1) || String(a.dueDate || '').localeCompare(String(b.dueDate || '')));
+    seen.add(key);
+    out.push({
+      key, txId: t.id, date: t.date, amount, bank: t.bank || null, accountLast4: t.last4 || null,
+      description: t.description || 'Pago a tarjeta', matchLabel: matches[0].targetLabel,
+      candidates: matches,
+    });
+  }
+  return out;
+}
+
 // ---------- Estados de débito y actividad de caja (Fase 1B) ----------
 
 export const DEBIT_PARSER_VERSION = '1b-0.1';
